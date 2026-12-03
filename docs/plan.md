@@ -17,8 +17,9 @@ milestone is started early.
    (orbit-capture-0001); INDEX.md row verified on disk.
 9. ✅ Install gateway as auto-start service (Startup folder fallback —
    Scheduled Task needed UAC elevation; systemd on the cloud VM).
-10. ⬜ Cloud: deploy to Oracle Cloud Always Free VM — Hermes install, move
-    `orbit/` + skill, gateway service, verify from Telegram.
+10. ⬜ Cloud: deploy to Serv00 free SSH host (Oracle requires a payment
+    method — replaced, see docs/deploy-serv00.md): Hermes install, move
+    `orbit/` + skill, gateway daemon, verify from Telegram.
 11. ✅ Backup/export check: git repo (auto-commit) + daily mirror to
     `OneDrive\ORBIT-backup` via Scheduled Task `ORBIT-Daily-Backup` (21:00).
 
