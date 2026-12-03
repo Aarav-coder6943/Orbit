@@ -1,0 +1,4 @@
+# No credentials live in this repo (API keys stay in %LOCALAPPDATA%\hermes\.env).
+# Ignore OS noise only.
+Thumbs.db
+Desktop.ini
