@@ -2,3 +2,6 @@
 # Ignore OS noise only.
 Thumbs.db
 Desktop.ini
+
+# Local run log from the backup script
+scripts/backup.log
