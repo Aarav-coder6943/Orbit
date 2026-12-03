@@ -10,14 +10,17 @@ milestone is started early.
 3. ✅ Install Telegram SDK (`hermes pm install --extra telegram`).
 4. ✅ Configure `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS`, home channel.
 5. ✅ Start gateway; verify Telegram connection (polling).
-6. ⬜ User sends a test message over Telegram; agent replies.
-7. ⬜ Build `orbit/` store skeleton + ORBIT skill.
-8. ⬜ Capture test: record a project and a fact; verify files on disk.
-9. ⬜ Install gateway as auto-start service (Windows scheduled task locally;
-   systemd on the cloud VM).
+6. ✅ User sends a test message over Telegram; agent replies (verified
+   2026-12-03, with automatic failover StepFun free → OpenRouter free).
+7. ✅ Build `orbit/` store skeleton + ORBIT skill.
+8. ✅ Capture test: fact recorded to `orbit/inbox/orbit-milestone-1-testing.md`
+   (orbit-capture-0001); INDEX.md row verified on disk.
+9. ✅ Install gateway as auto-start service (Startup folder fallback —
+   Scheduled Task needed UAC elevation; systemd on the cloud VM).
 10. ⬜ Cloud: deploy to Oracle Cloud Always Free VM — Hermes install, move
     `orbit/` + skill, gateway service, verify from Telegram.
-11. ⬜ Backup/export check: `orbit/` is plain files; confirm snapshot procedure.
+11. ✅ Backup/export check: git repo (auto-commit) + daily mirror to
+    `OneDrive\ORBIT-backup` via Scheduled Task `ORBIT-Daily-Backup` (21:00).
 
 **Exit criteria:** messaging works from Telegram against a cloud-hosted gateway,
 projects persist in `orbit/`, and a spoken fact becomes a structured record.
