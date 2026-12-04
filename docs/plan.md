@@ -17,11 +17,13 @@ milestone is started early.
    (orbit-capture-0001); INDEX.md row verified on disk.
 9. ✅ Install gateway as auto-start service (Startup folder fallback —
    Scheduled Task needed UAC elevation; systemd on the cloud VM).
-10. ⬜ Cloud: deploy to Serv00 free SSH host (Oracle requires a payment
-    method — replaced, see docs/deploy-serv00.md): Hermes install, move
-    `orbit/` + skill, gateway daemon, verify from Telegram.
-11. ✅ Backup/export check: git repo (auto-commit) + daily mirror to
-    `OneDrive\ORBIT-backup` via Scheduled Task `ORBIT-Daily-Backup` (21:00).
+10. ✅ Cloud: deployed serverless bot to Cloudflare Workers (free tier) —
+    webhook + D1 store + LLM tool-loop; laptop gateway retired, webhook
+    registered, live test verified (orbit-capture-0001 in D1). Replaces the
+    Serv00/Oracle plans; see bot/ and docs/architecture.md.
+11. ✅ Backup/export check: `/export` command in bot + git repo + daily
+    OneDrive mirror via Scheduled Task `ORBIT-Daily-Backup` (21:00).
+    D1 also keeps 7-day point-in-time recovery (Time Travel).
 
 **Exit criteria:** messaging works from Telegram against a cloud-hosted gateway,
 projects persist in `orbit/`, and a spoken fact becomes a structured record.
@@ -31,6 +33,11 @@ projects persist in `orbit/`, and a spoken fact becomes a structured record.
 - Hermes cron job (natural language) delivering to the Telegram home channel.
 - Briefing reads `orbit/`: active projects, deadlines, stale items.
 - Test: trigger cron manually, verify delivery, verify no invented content.
+
+**Status (2026-12-04):** the serverless bot ships a `scheduled` handler
+(`runBriefing` in bot/src/index.ts) that reads D1 and messages the home
+chat. Remaining: register the cron trigger in wrangler.jsonc, deploy,
+trigger a test run.
 
 ## Milestone 3 — Daily AI tools & technology discovery briefing
 

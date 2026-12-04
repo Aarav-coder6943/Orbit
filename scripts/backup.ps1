@@ -31,6 +31,25 @@ try {
     } else {
         throw "robocopy failed with code $LASTEXITCODE"
     }
+
+    # 3. Dump the live D1 store (the serverless bot's database) to JSON.
+    #    wrangler must be reachable; it lives in bot/node_modules.
+    $botDir = Join-Path $orbitRoot "bot"
+    $tables = @("records", "messages", "interests", "meta", "counters")
+    $d1Dir = Join-Path $oneDriveBackup "d1"
+    New-Item -ItemType Directory -Force -Path $d1Dir | Out-Null
+    foreach ($t in $tables) {
+        $out = Join-Path $d1Dir "$t.json"
+        Push-Location $botDir
+        try {
+            npx wrangler d1 execute orbit --remote --json --command "SELECT * FROM $t" 2>$null |
+                Out-File -FilePath $out -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { throw "wrangler exit $LASTEXITCODE" }
+            Log "d1: exported $t"
+        } finally {
+            Pop-Location
+        }
+    }
 } catch {
     Log "FAILED: $_"
     exit 1
