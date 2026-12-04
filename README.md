@@ -1,67 +1,68 @@
 # ORBIT
 
-Cloud-hosted personal AI operations manager, powered by [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+Cloud-hosted personal AI operations manager, running as a serverless Telegram
+bot on Cloudflare Workers.
 
-ORBIT maintains structured knowledge about projects, interests, research, commitments
-and deadlines — reachable from Telegram — so you never have to manually maintain a
-second brain.
+ORBIT maintains structured knowledge about projects, interests, research,
+commitments and deadlines — reachable from Telegram — so you never have to
+manually maintain a second brain.
 
 ## Status
 
+All milestones complete (2026-12-04).
+
 | Milestone | Scope | Status |
 |---|---|---|
-| 1 | Telegram connectivity, cloud availability, persistent project memory, basic information capture | In progress |
-| 2 | Daily personal operations briefing (Hermes cron) | Planned |
-| 3 | Daily AI tools & technology discovery briefing | Planned |
-| 4 | Interest tracking from repeated research/conversations | Planned |
-| 5 | Deadline & project prioritization | Planned |
-| 6 | Read-only integrations with authorized information sources | Planned |
+| 1 | Telegram connectivity, cloud availability, persistent memory, capture | ✅ |
+| 2 | Daily personal operations briefing (08:00 IST) | ✅ |
+| 3 | Daily AI/tech discovery briefing (20:00 IST) | ✅ |
+| 4 | Interest tracking from repeated research | ✅ |
+| 5 | Deadline prioritization with overdue detection | ✅ |
+| 6 | Read-only source integration (`fetch_url`) | ✅ |
 
 ## Architecture
 
-ORBIT does not rebuild what Hermes already provides. Hermes Agent provides the
-Telegram gateway, conversational memory, session persistence, cron scheduling,
-approvals and security. ORBIT adds a **structured store** that is deliberately
-kept separate from conversational memory:
+Telegram **pushes** messages to a webhook; the Worker runs only while handling
+a message, then sleeps — no server, no gateway, no laptop dependency.
 
 ```
-Telegram ──► Hermes Gateway (single process, cloud host)
-               │
-               ├── Conversational memory → Hermes built-in (MEMORY.md, session search)
-               ├── Structured store      → orbit/ directory in this workspace (ORBIT skill)
-               ├── Briefings             → Hermes cron → Telegram home channel (milestone 2+)
-               └── Sources               → read-only integrations (milestone 6)
+Telegram ──push──▶ Worker (orbit-bot.aaravdevs.workers.dev)
+                     ├── LLM tool-loop (OpenRouter free models)
+                     ├── D1 database "orbit" (structured store)
+                     └── cron → ops briefing / discovery briefing ──▶ Telegram
 ```
-
-### Layout
 
 ```
 Orbit/
 ├── README.md            ← this file
 ├── docs/
-│   ├── architecture.md  ← proposed architecture and integration limits
-│   └── plan.md          ← staged implementation plan
-├── orbit/               ← the structured store (the actual "second brain")
-│   ├── INDEX.md         ← machine-maintained index over all records
-│   ├── projects/        ← one markdown file per project
-│   ├── commitments/     ← explicit deadlines/commitments (never inferred)
-│   └── inbox/           ← captured facts awaiting classification
-└── (skill)              ← ~/.hermes/skills/orbit/SKILL.md — how Hermes edits the store
+│   ├── architecture.md  ← current architecture + evolution log
+│   ├── plan.md          ← milestone plan (all ✅)
+│   └── deploy-serv00.md ← obsolete (pre-serverless deployment plan)
+├── bot/                 ← the serverless bot
+│   ├── src/index.ts     ← webhook, tool-loop, briefings, cron
+│   ├── schema.sql       ← D1 schema (records, messages, interests, meta)
+│   └── wrangler.jsonc   ← deploy config + cron triggers
+├── orbit/               ← original markdown store (milestone 1, now superseded by D1)
+└── scripts/backup.ps1   ← daily git + OneDrive mirror + D1 JSON dump
 ```
 
 ## Principles
 
-- Prefer existing Hermes functionality over custom code.
-- Structured data lives in `orbit/`, separate from conversational memory.
-- Never silently invent deadlines or commitments — only record what was stated,
-  with the source and date of the statement.
-- Consequential actions go through Hermes' approval gate.
-- Credentials live only in `~/.hermes/.env`, never in this repository.
-- Read-only integrations wherever possible; exports and backups supported.
+- Structured data (`records`, `interests`) lives in D1, separate from
+  conversational memory (`messages`).
+- Never silently invent deadlines — `due_date` is only ever recorded from an
+  explicit user-stated date.
+- No write access to external systems; integrations are read-only.
+- Credentials live only in Worker secrets, never in this repository.
+- Backups: `/export` on demand, plus a nightly D1 dump to OneDrive.
 
 ## Operating it
 
-- Chat: Telegram bot (allowlisted to one user).
-- Inspect records: open `orbit/` directly, or ask ORBIT over Telegram.
-- The ORBIT skill (`~/.hermes/skills/orbit/SKILL.md`) defines how records are
-  created and updated.
+- Chat: Telegram bot, allowlisted to a single user.
+- Commands: `/start`, `/export`, `/interests`.
+- Briefings: cron at 02:30 and 14:30 UTC; manual triggers at
+  `/internal/briefing` and `/internal/discovery` (key-protected).
+- Deploy changes: `cd bot && npx wrangler deploy`.
+- Backups: `scripts/backup.ps1`, run daily at 21:00 via Scheduled Task
+  `ORBIT-Daily-Backup`.

@@ -1,7 +1,9 @@
 # ORBIT Staged Implementation Plan
 
-Each milestone is tested end-to-end before the next begins. Nothing in a later
-milestone is started early.
+Each milestone is tested end-to-end before the next begins.
+
+**All milestones 1–6 complete (2026-12-04)** on the serverless architecture
+(Cloudflare Workers + D1 + OpenRouter free models); see docs/architecture.md.
 
 ## Milestone 1 — Telegram, cloud, persistent memory, capture (current)
 
@@ -28,40 +30,50 @@ milestone is started early.
 **Exit criteria:** messaging works from Telegram against a cloud-hosted gateway,
 projects persist in `orbit/`, and a spoken fact becomes a structured record.
 
-## Milestone 2 — Daily personal operations briefing
+## Milestone 2 — Daily personal operations briefing ✅
 
-- Hermes cron job (natural language) delivering to the Telegram home channel.
-- Briefing reads `orbit/`: active projects, deadlines, stale items.
-- Test: trigger cron manually, verify delivery, verify no invented content.
+- Worker cron `30 2 * * *` UTC (08:00 IST) → `runBriefing` reads D1
+  (active records + commitments) and messages the home chat.
+- Manual trigger `/internal/briefing?key=…` for testing.
+- Test (2026-12-04): delivered to Telegram after fixing a model bug —
+  `nemotron-3.5-lightning` is a reasoning model that burned max_tokens on its
+  thinking trace and returned `content=null`; primary model swapped to
+  `nemotron-3-ultra` with explicit fallback retry on empty content.
 
-**Status (2026-12-04):** the serverless bot ships a `scheduled` handler
-(`runBriefing` in bot/src/index.ts) that reads D1 and messages the home
-chat. Remaining: register the cron trigger in wrangler.jsonc, deploy,
-trigger a test run.
+## Milestone 3 — Daily AI tools & technology discovery briefing ✅
 
-## Milestone 3 — Daily AI tools & technology discovery briefing
+- Worker cron `30 14 * * *` UTC (20:00 IST) → `runDiscovery`: fetches Hacker
+  News top stories (free no-key API), curates against tracked interests.
+- Spaced from the ops briefing so the 50 req/day free-model quota isn't hit
+  twice at once.
+- Test (2026-12-04): `/internal/discovery` delivered a real briefing.
 
-- Second cron job with a web-research prompt, curated against `interests`.
-- Cost control: cheap auxiliary model for the research turn.
+## Milestone 4 — Interest tracking ✅
 
-## Milestone 4 — Interest tracking
+- `log_interest` tool tallies topics into the `interests` table (count +
+  last_seen), invoked from a system-prompt rule when the user researches a
+  topic. `/interests` lists them.
+- Interests feed the discovery briefing (M3).
+- Test (2026-12-04): live webhook message produced `local LLMs ×1` in D1.
 
-- Skill rule: repeated research topics are tallied into `orbit/interests.md`.
-- Derived only from observed conversations/records — no guessing.
+## Milestone 5 — Deadline & prioritization ✅
 
-## Milestone 5 — Deadline & prioritization
+- `commitment` records carry `due_date` — only ever from explicit user-stated
+  dates (prompt rule + format guard; never invented).
+- Both briefings order commitments by due date and tag `[OVERDUE]` when the
+  date has passed.
 
-- `orbit/commitments/` with explicit-source deadlines only.
-- Priority ranking in briefings; overdue detection.
+## Milestone 6 — Read-only source integrations ✅ (first connector)
 
-## Milestone 6 — Read-only source integrations
-
-- Add read-only connectors (MCP or skills) for authorized sources.
-- Every extracted fact lands in `orbit/inbox/` with source attribution.
+- `fetch_url` tool: read-only public http(s) GET, 8s timeout, 100 KB cap,
+  tags stripped, text truncated — no auth, no writes, no internal hosts.
+- Extracted facts land as `capture` records with `source` attribution.
+- Test (2026-12-04): bot fetched example.com and summarized it in chat.
+- Later connectors (authenticated sources) follow the same read-only pattern.
 
 ## Testing discipline
 
 - Every component is exercised for real before the next step (real Telegram
-  message, real file write, real cron delivery).
-- Credentials stay in `~/.hermes/.env`.
-- Consequential actions always go through Hermes approval.
+  message, real D1 write, real briefing delivery).
+- Credentials live only in Worker secrets (Cloudflare) — never in this repo.
+- Consequential actions require user approval in chat (no write integrations).
