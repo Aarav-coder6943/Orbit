@@ -22,15 +22,44 @@ status below.
   update round-trip with diff, briefing idempotency (skip + force),
   regression of all v1 features (capture/search/export/interests).
 
-### Phase 2 — Intelligent priority engine ⬜
-- `priority.ts` + scoring tests already written (see bot/src/priority.ts).
-- Remaining: record columns (importance/effort/depends_on/postpone_cost),
-  LLM tool to set them, `/focus` command, briefing integration, prompt split.
+### Phase 2 — Intelligent priority engine ✅ (2026-12-05)
+- Migration `0003_priority`: record columns importance/effort_minutes/
+  postpone_cost/depends_on + cached priority_score.
+- `priority.ts` explainable scoring: factors visible, unknowns disclosed,
+  never invented. Tool `set_priority` (user-stated fields only).
+- `/focus` command: ranked top-5 with per-factor explanation.
+- Briefing includes the ranked focus block.
 
-### Phase 3 — Contextual memory + decision journal ⬜
-### Phase 4 — Mission Control (`/status`, `/today`, `/week`, inline buttons) ⬜
-### Phase 5 — Briefings v2 + proactive alerts + weekly review ⬜
-### Phase 6 — Connectors + opportunity radar ⬜
+### Phase 3 — Contextual memory + decision journal ✅ (2026-12-05)
+- Migration `0004_memory_decisions`: `memory` (fact/assumption/suggestion,
+  soft delete, corrected_from history) + `decisions` (rationale verbatim,
+  expected outcome, review_on, outcome).
+- Tools: save_memory, list_memory, correct_memory, delete_memory,
+  log_decision, resolve_decision. Commands: `/memory`, `/review`.
+- Live-tested: save → correct round-trip keeps old content; decision logged
+  with rationale.
+
+### Phase 4 — Mission Control ✅ (2026-12-05)
+- `/status`, `/today`, `/week`, `/projects` — deterministic view composers
+  in `views.ts` (unit-tested, never model-generated).
+- Inline ↻ Refresh buttons on /status and /today via callback_query.
+- Debug endpoint `/internal/view?cmd=…` for headless verification.
+
+### Phase 5 — Briefings v2 + proactive alerts + weekly review ✅ (2026-12-05)
+- Briefing v2: schedule block + ranked focus + decisions due for review.
+- Proactive cron 06:00 IST (00:30 UTC): overdue escalation, stalled
+  projects, today/tomorrow conflicts, decisions due — deterministic, free.
+- Weekly review cron Sunday 20:00 IST: stats + 1 LLM call/week.
+- All jobs idempotent via `cron_runs` (skip + `force=1` override tested).
+
+### Phase 6 — Connectors + opportunity radar ✅ (2026-12-05)
+- `connectors.ts` registry: `fetch_rss` (RSS/Atom), `github_lookup`
+  (public API, read-only), `fetch_url` (existing). All best-effort,
+  error strings instead of throws.
+- Opportunity radar: `rankByInterests` ranks discovery stories against
+  tracked interests (pure, tested); matched items flagged `[interest: …]`.
+- `/discover` on-demand: runs once/day, replays stored result after that
+  (no extra model call).
 
 ## Milestone 1 — Telegram, cloud, persistent memory, capture (current)
 

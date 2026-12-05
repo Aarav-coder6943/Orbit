@@ -244,7 +244,11 @@ export function composeDay(
   if (active.length) {
     lines.push("Schedule:");
     for (const it of active) {
-      const t = it.schedule.start_time ? `${it.schedule.start_time}-${it.schedule.end_time}` : "all day";
+      const t = it.schedule.start_time
+        ? `${it.schedule.start_time}-${it.schedule.end_time}`
+        : it.schedule.end_time
+          ? `until ${it.schedule.end_time}`
+          : "all day";
       lines.push(`- ${t} ${it.schedule.title}`);
     }
   } else {

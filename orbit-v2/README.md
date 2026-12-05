@@ -9,19 +9,20 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 2.0 in progress — see `docs/assessment.md` for the roadmap.
+ORBIT 2.0 complete — all phases shipped 2026-12-05. See `docs/assessment.md`
+for the roadmap and `docs/plan.md` for per-phase details.
 
 | Phase | Scope | Status |
 |---|---|---|
 | v1 | Telegram, cloud, memory, capture, briefings, interests, deadlines, fetch | ✅ (frozen in `orbit-v1/`) |
 | 2.0-1 | Recurring schedules, exceptions, operating modes, IST fix, migrations, tests | ✅ |
-| 2.0-2 | Intelligent priority engine | ⬜ |
-| 2.0-3 | Contextual memory + decision journal | ⬜ |
-| 2.0-4 | Mission Control (`/status`, `/today`, `/week`, inline buttons) | ⬜ |
-| 2.0-5 | Briefings v2 + proactive alerts + weekly review | ⬜ |
-| 2.0-6 | Connectors + opportunity radar | ⬜ |
+| 2.0-2 | Intelligent priority engine (explainable, `/focus`) | ✅ |
+| 2.0-3 | Contextual memory + decision journal (`/memory`, `/review`) | ✅ |
+| 2.0-4 | Mission Control (`/status`, `/today`, `/week`, `/projects`, refresh buttons) | ✅ |
+| 2.0-5 | Briefings v2 + proactive alerts + weekly review | ✅ |
+| 2.0-6 | Connectors (RSS, GitHub) + opportunity radar (`/discover`) | ✅ |
 
-Run tests: `cd bot && npm test` (40 unit tests, vitest).
+Run tests: `cd bot && npm test` (54 unit tests, vitest).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 
 ## Architecture
@@ -64,12 +65,42 @@ Orbit/
 ## Operating it
 
 - Chat: Telegram bot, allowlisted to a single user.
-- Commands: `/start`, `/export`, `/interests`, `/schedule`.
+
+### Commands
+
+| Command | What it shows |
+|---|---|
+| `/start` | Greeting |
+| `/status` | Mode + day schedule + top focus + overdue + stalled + counts (↻ refresh button) |
+| `/today` | Today's schedule, due-today, do-these-next (↻ refresh button) |
+| `/week` | 7-day agenda with deadlines on their days |
+| `/focus` | Top 5 ranked by the priority engine, with per-factor explanations |
+| `/projects` | Projects with open commitments, stalls, next due |
+| `/schedule` | Full schedule view: day, recurring, exceptions, mode, conflicts |
+| `/memory` | Inspect remembered facts/assumptions/suggestions |
+| `/review` | Decision journal: due reviews + recently reviewed |
+| `/discover` | On-demand discovery briefing (once/day, then replays stored one) |
+| `/interests` | Tracked research interests |
+| `/export` | Export of all records |
+
+- Natural language does the rest: capture facts ("capture this: …"), set
+  priorities ("physics assignment is critical, due tomorrow, ~2 hours"),
+  remember preferences ("remember that I study best in the morning"),
+  log decisions ("I'm going with X because Y"), read feeds/repos.
 - Schedules are captured naturally: "school every weekday until 2:30",
   "unavailable this Sunday", "switch to exam mode until the 20th".
-- Briefings: cron at 02:30 and 14:30 UTC; manual triggers at
-  `/internal/briefing` and `/internal/discovery` (key-protected; `&force=1`
-  bypasses the once-per-day idempotency ledger).
+
+### Scheduled jobs (all idempotent via `cron_runs`, `&force=1` overrides)
+
+| UTC | IST | Job |
+|---|---|---|
+| 00:30 daily | 06:00 | Proactive check (deterministic, free): overdue, stalls, conflicts |
+| 02:30 daily | 08:00 | Operations briefing (schedule + focus + decisions + prose) |
+| 14:00 Sun | 20:00 Sun | Weekly review (stats + 1 model call) |
+| 14:30 daily | 20:30 | Discovery briefing (interest-ranked radar) |
+
+- Manual triggers (key-protected): `/internal/briefing`, `/internal/discovery`,
+  `/internal/proactive`, `/internal/weekly`, `/internal/view?cmd=…`.
 - Deploy changes: `cd bot && npx wrangler deploy`.
 - Backups: `scripts/backup.ps1`, run daily at 21:00 via Scheduled Task
-  `ORBIT-Daily-Backup`.
+  `ORBIT-Daily-Backup` (dumps all 11 D1 tables to OneDrive).

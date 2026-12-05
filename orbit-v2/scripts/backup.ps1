@@ -36,7 +36,8 @@ try {
     #    wrangler must be reachable; it lives in bot/node_modules.
     $botDir = Join-Path $orbitRoot "bot"
     $tables = @("records", "messages", "interests", "meta", "counters",
-                "schedules", "schedule_exceptions", "operating_modes", "cron_runs")
+                "schedules", "schedule_exceptions", "operating_modes", "cron_runs",
+                "memory", "decisions")
     $d1Dir = Join-Path $oneDriveBackup "d1"
     New-Item -ItemType Directory -Force -Path $d1Dir | Out-Null
     foreach ($t in $tables) {

@@ -15,6 +15,19 @@ import {
   type ScheduleException,
   type OperatingMode,
 } from "./schedule";
+import { scoreRecord, explainPriority } from "./priority";
+import {
+  rankFocus,
+  focusLines,
+  composeStatus,
+  composeToday,
+  composeWeek,
+  composeProjects,
+  rankByInterests,
+  type ScoreableRecord,
+  type ProjectInfo,
+} from "./views";
+import { fetchRss, githubLookup } from "./connectors";
 
 export interface Env {
   DB: D1Database;
@@ -35,6 +48,12 @@ interface TelegramUpdate {
     from?: { id: number };
     text?: string;
     date: number;
+  };
+  callback_query?: {
+    id: string;
+    from: { id: number };
+    data?: string;
+    message?: { chat: { id: number } };
   };
 }
 
@@ -71,7 +90,22 @@ Schedules (recurring vs one-off):
 Behavior:
 - Greet briefly on /start. Answer questions from the store when asked.
 - When the user says "capture this: ..." or clearly dictates a fact, save it with save_record.
-- Deadlines/commitments: only save with an explicit user-stated date.`;
+- Deadlines/commitments: only save with an explicit user-stated date.
+- Priority metadata: when the user STATES importance ("this is critical"),
+  effort ("takes about an hour"), consequences of delay, or that something
+  blocks something else, call set_priority with only those fields. Never
+  guess values — absent fields stay unknown (they score 0, disclosed).
+- Contextual memory: user-stated preferences/assumptions ("I study best in
+  the morning", "assume I'm free Sundays") → save_memory as fact/assumption/
+  suggestion. You MUST call the tool — never say something is saved without
+  a tool result confirming it. To correct or delete, call list_memory first
+  to find the id; NEVER ask the user for an orbit-mem id.
+- Decision journal: when the user records a decision ("I'm going with X
+  because Y"), call log_decision with their rationale verbatim. When they
+  report how a past decision turned out, call resolve_decision.
+- Connectors: fetch_rss for feed reading, github_lookup for repos, fetch_url
+  for any page. All read-only.
+- Never repeat a save for the same content; check first when unsure.`;
 
 const TOOLS = [
   {
@@ -248,6 +282,141 @@ const TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "set_priority",
+      description:
+        "Attach user-stated priority metadata to a record and recompute its explainable score. Pass ONLY fields the user actually stated — never invent values. importance/postpone_cost are 1-5.",
+      parameters: {
+        type: "object",
+        properties: {
+          record_id: { type: "string" },
+          importance: { type: "integer", description: "1-5, only if user stated" },
+          effort_minutes: { type: "integer", description: "only if user stated" },
+          postpone_cost: { type: "integer", description: "1-5, only if user stated" },
+          depends_on: { type: "string", description: "blocking record/project id, only if user stated" },
+        },
+        required: ["record_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "save_memory",
+      description:
+        "Store a contextual memory the user stated: kind=fact (verifiable), kind=assumption (something we assume until told otherwise), kind=suggestion (an idea worth remembering).",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["fact", "assumption", "suggestion"] },
+          content: { type: "string", description: "Short, in the user's words" },
+        },
+        required: ["kind", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "correct_memory",
+      description: "Correct an existing memory item after the user contradicts it. Keeps the old content as corrected_from. Call list_memory first if you don't know the id.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          content: { type: "string", description: "The corrected content" },
+        },
+        required: ["id", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_memory",
+      description: "List active memory items with their ids. Call before correct_memory/delete_memory, or when the user asks what you remember.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["fact", "assumption", "suggestion"] },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_memory",
+      description: "Soft-delete a memory item at the user's clear request.",
+      parameters: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "log_decision",
+      description:
+        "Record a decision the user made, with their rationale verbatim. review_on only if they explicitly said when to revisit.",
+      parameters: {
+        type: "object",
+        properties: {
+          decision: { type: "string" },
+          rationale: { type: "string" },
+          expected: { type: "string", description: "expected outcome, if stated" },
+          review_on: { type: "string", description: "YYYY-MM-DD, explicit only" },
+        },
+        required: ["decision"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "resolve_decision",
+      description: "Record how a past decision actually turned out (user-reported), marking it reviewed.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          outcome: { type: "string" },
+        },
+        required: ["id", "outcome"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_rss",
+      description: "Read an RSS/Atom feed (read-only connector). Returns top entries as lines.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          limit: { type: "integer" },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "github_lookup",
+      description: "Look up a public GitHub repository (read-only connector). Returns stars, language, activity.",
+      parameters: {
+        type: "object",
+        properties: { repo: { type: "string", description: "owner/name" } },
+        required: ["repo"],
+      },
+    },
+  },
 ] as unknown as unknown[];
 
 const MAX_TOOL_ROUNDS = 4;
@@ -300,10 +469,13 @@ async function tg(env: Env, method: string, payload: unknown): Promise<unknown> 
   return res.json();
 }
 
-async function sendText(env: Env, chatId: number, text: string): Promise<void> {
+async function sendText(env: Env, chatId: number, text: string, replyMarkup?: unknown): Promise<void> {
   // Telegram hard-caps messages at 4096 chars; chunk if needed.
   for (let i = 0; i < text.length; i += 4000) {
-    await tg(env, "sendMessage", { chat_id: chatId, text: text.slice(i, i + 4000) });
+    const payload: Record<string, unknown> = { chat_id: chatId, text: text.slice(i, i + 4000) };
+    // Only attach the keyboard to the first chunk.
+    if (replyMarkup && i === 0) payload.reply_markup = replyMarkup;
+    await tg(env, "sendMessage", payload);
   }
 }
 
@@ -569,6 +741,178 @@ async function setMode(env: Env, a: Record<string, unknown>, source: string): Pr
   return `mode set: ${name} from ${startsOn}${endsOn ? ` until ${endsOn}` : " until changed"}${prevNote}`;
 }
 
+// ---------- Priority / memory / decision store (Phase 2 + 3) ----------
+
+interface RecordRow extends ScoreableRecord {
+  status: string;
+  project: string | null;
+  updated_at: string;
+}
+
+async function setPriority(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.record_id ?? "");
+  if (!/^orbit-\w+-\d{4,}$/.test(id)) return "error: record_id must be an orbit-… id (use search_records)";
+  const row = await env.DB.prepare("SELECT * FROM records WHERE id = ?").bind(id).first<RecordRow>();
+  if (!row) return `error: no record ${id}`;
+
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  const changed: string[] = [];
+  const setIf = (field: string, col: string, lo: number, hi: number, label: string) => {
+    if (a[field] === undefined || a[field] === null) return;
+    const v = Number(a[field]);
+    if (!Number.isInteger(v) || v < lo || v > hi) throw new Error(`${field} must be ${lo}-${hi}`);
+    sets.push(`${col} = ?`);
+    binds.push(v);
+    changed.push(`${label}=${v}`);
+  };
+  try {
+    setIf("importance", "importance", 1, 5, "importance");
+    setIf("postpone_cost", "postpone_cost", 1, 5, "postpone_cost");
+    if (a.effort_minutes !== undefined && a.effort_minutes !== null) {
+      const v = Number(a.effort_minutes);
+      if (!Number.isInteger(v) || v < 1 || v > 60 * 24 * 30) throw new Error("effort_minutes out of range");
+      sets.push("effort_minutes = ?");
+      binds.push(v);
+      changed.push(`effort=${v}m`);
+    }
+    if (a.depends_on !== undefined) {
+      const dep = a.depends_on ? String(a.depends_on) : null;
+      if (dep && !/^orbit-\w+-\d{4,}$/.test(dep)) throw new Error("depends_on must be an orbit-… id");
+      sets.push("depends_on = ?");
+      binds.push(dep);
+      changed.push(`depends_on=${dep ?? "cleared"}`);
+    }
+  } catch (e) {
+    return `error: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (!sets.length) return "error: nothing to set (pass at least one field)";
+
+  // Recompute the explainable score with fresh values.
+  const merged: RecordRow = { ...row };
+  for (const f of ["importance", "postpone_cost", "effort_minutes", "depends_on"]) {
+    const idx = sets.findIndex((s) => s.startsWith(`${f} =`));
+    if (idx >= 0) (merged as unknown as Record<string, unknown>)[f] = binds[idx];
+  }
+  const link = merged.depends_on
+    ? await env.DB.prepare("SELECT id, updated_at FROM records WHERE id = ?").bind(merged.depends_on).first<{ id: string; updated_at: string }>()
+    : null;
+  const linkIsProject = link && merged.depends_on?.startsWith("orbit-project-");
+  const stalled = link?.updated_at
+    ? Math.floor((Date.now() - Date.parse(link.updated_at)) / 86_400_000)
+    : null;
+  const result = scoreRecord(
+    {
+      due_date: merged.due_date,
+      importance: merged.importance,
+      effort_minutes: merged.effort_minutes,
+      postpone_cost: merged.postpone_cost,
+      depends_on: linkIsProject ? null : merged.depends_on,
+      project_active: linkIsProject ? true : undefined,
+      stalled_days: stalled,
+    },
+    todayIST(),
+  );
+
+  sets.push("priority_score = ?", "priority_updated_at = ?", "updated_at = ?");
+  binds.push(result.score, new Date().toISOString(), new Date().toISOString(), id);
+  await env.DB.prepare(`UPDATE records SET ${sets.join(", ")} WHERE id = ?`).bind(...binds).run();
+  return `priority updated ${id} (${changed.join(", ")}) → score ${result.score} ${result.band}\n${explainPriority(result)}`;
+}
+
+// Memory ids: orbit-mem-NNNN (counters key 'mem').
+async function saveMemory(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const kind = a.kind;
+  if (kind !== "fact" && kind !== "assumption" && kind !== "suggestion") return "error: kind must be fact/assumption/suggestion";
+  const content = String(a.content ?? "").trim();
+  if (!content) return "error: content required";
+  if (content.length > 500) return "error: content too long (max 500)";
+  const id = await nextId(env.DB, "mem");
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("INSERT INTO memory (id, kind, content, status, source, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?, ?)")
+    .bind(id, kind, content, source, now, now)
+    .run();
+  return `memory saved ${id} [${kind}]`;
+}
+
+async function correctMemory(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  const content = String(a.content ?? "").trim();
+  if (!content) return "error: content required";
+  const row = await env.DB.prepare("SELECT content, status FROM memory WHERE id = ?").bind(id).first<{ content: string; status: string }>();
+  if (!row) return `error: no memory ${id}`;
+  if (row.status === "deleted") return `error: ${id} is deleted`;
+  await env.DB
+    .prepare("UPDATE memory SET content = ?, corrected_from = ?, updated_at = ? WHERE id = ?")
+    .bind(content, row.content, new Date().toISOString(), id)
+    .run();
+  return `memory ${id} corrected (was: ${row.content.slice(0, 80)})`;
+}
+
+async function deleteMemory(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  const row = await env.DB.prepare("SELECT status FROM memory WHERE id = ?").bind(id).first<{ status: string }>();
+  if (!row) return `error: no memory ${id}`;
+  if (row.status === "deleted") return `memory ${id} already deleted`;
+  await env.DB.prepare("UPDATE memory SET status = 'deleted', updated_at = ? WHERE id = ?").bind(new Date().toISOString(), id).run();
+  return `memory ${id} deleted`;
+}
+
+async function listMemory(env: Env, a: Record<string, unknown>): Promise<string> {
+  const kind = a.kind ? String(a.kind) : null;
+  const rows = kind
+    ? await env.DB
+        .prepare("SELECT id, kind, content FROM memory WHERE status = 'active' AND kind = ? ORDER BY updated_at DESC LIMIT 30")
+        .bind(kind)
+        .all<{ id: string; kind: string; content: string }>()
+    : await env.DB
+        .prepare("SELECT id, kind, content FROM memory WHERE status = 'active' ORDER BY kind, updated_at DESC LIMIT 30")
+        .all<{ id: string; kind: string; content: string }>();
+  const list = rows.results ?? [];
+  if (!list.length) return "(memory empty)";
+  return list.map((r) => `${r.id} [${r.kind}] ${r.content}`).join("\n");
+}
+
+async function logDecision(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const decision = String(a.decision ?? "").trim();
+  if (!decision) return "error: decision required";
+  if (decision.length > 500) return "error: decision too long";
+  const reviewOn = a.review_on != null ? (isValidDate(a.review_on) ? String(a.review_on) : null) : null;
+  if (a.review_on != null && !reviewOn) return "error: review_on must be YYYY-MM-DD";
+  const id = await nextId(env.DB, "dec");
+  await env.DB
+    .prepare(
+      `INSERT INTO decisions (id, decided_on, decision, rationale, expected, review_on, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      todayIST(),
+      decision,
+      a.rationale ? String(a.rationale).slice(0, 500) : null,
+      a.expected ? String(a.expected).slice(0, 500) : null,
+      reviewOn,
+      source,
+      new Date().toISOString(),
+    )
+    .run();
+  return `decision logged ${id}${reviewOn ? ` (review ${reviewOn})` : ""}`;
+}
+
+async function resolveDecision(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  const outcome = String(a.outcome ?? "").trim();
+  if (!outcome) return "error: outcome required";
+  const row = await env.DB.prepare("SELECT id FROM decisions WHERE id = ?").bind(id).first();
+  if (!row) return `error: no decision ${id}`;
+  await env.DB
+    .prepare("UPDATE decisions SET outcome = ?, reviewed_at = ? WHERE id = ?")
+    .bind(outcome, new Date().toISOString(), id)
+    .run();
+  return `decision ${id} marked reviewed`;
+}
+
 // ---------- History ----------
 
 async function loadHistory(db: D1Database, chatId: number) {
@@ -690,6 +1034,37 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  // ---------- Mission Control commands (Phases 2-5) — all deterministic ----------
+
+  if (trimmed === "/focus" || trimmed === "/status" || trimmed === "/today" || trimmed === "/week" || trimmed === "/projects") {
+    const view = await missionControlView(env, trimmed.slice(1));
+    const markup =
+      trimmed === "/status" || trimmed === "/today"
+        ? { inline_keyboard: [[{ text: "↻ Refresh", callback_data: `refresh:${trimmed.slice(1)}` }]] }
+        : undefined;
+    await sendText(env, chatId, view, markup);
+    return;
+  }
+
+  if (trimmed === "/memory") {
+    await sendText(env, chatId, await memoryOverview(env));
+    return;
+  }
+
+  if (trimmed === "/review") {
+    await sendText(env, chatId, await reviewOverview(env));
+    return;
+  }
+
+  if (trimmed === "/discover") {
+    const res = await runDiscovery(env);
+    if (res.startsWith("skipped")) {
+      const last = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_discovery'").first<{ value: string }>();
+      await sendText(env, chatId, last ? `Discovery already ran today — here it is again:\n\n${last.value}` : res);
+    }
+    return;
+  }
+
   await pushMessage(env.DB, chatId, "user", trimmed);
   const history = await loadHistory(env.DB, chatId);
 
@@ -745,6 +1120,26 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
               output = await addException(env, args, source);
             } else if (call.function.name === "set_mode") {
               output = await setMode(env, args, source);
+            } else if (call.function.name === "set_priority") {
+              output = await setPriority(env, args);
+            } else if (call.function.name === "save_memory") {
+              output = await saveMemory(env, args, source);
+            } else if (call.function.name === "correct_memory") {
+              output = await correctMemory(env, args);
+            } else if (call.function.name === "delete_memory") {
+              output = await deleteMemory(env, args);
+            } else if (call.function.name === "list_memory") {
+              output = await listMemory(env, args);
+            } else if (call.function.name === "log_decision") {
+              output = await logDecision(env, args, source);
+            } else if (call.function.name === "resolve_decision") {
+              output = await resolveDecision(env, args);
+            } else if (call.function.name === "fetch_rss") {
+              const r = await fetchRss(String(args.url ?? ""), Number(args.limit) || 8);
+              output = r.text;
+            } else if (call.function.name === "github_lookup") {
+              const r = await githubLookup(String(args.repo ?? ""));
+              output = r.text;
             } else {
               output = `unknown tool ${call.function.name}`;
             }
@@ -829,6 +1224,191 @@ async function scheduleOverview(env: Env): Promise<string> {
   return lines.join("\n");
 }
 
+// ---------- Mission Control data loaders (Phases 2-4) ----------
+
+interface FocusData {
+  focus: ReturnType<typeof rankFocus>;
+  overdue: { id: string; body: string; due_date: string }[];
+  dueToday: { id: string; body: string; due_date: string }[];
+  stalledProjects: { id: string; body: string; stalled_days: number }[];
+  projectViews: {
+    id: string;
+    body: string;
+    status: string;
+    stalled_days: number;
+    openCommitments: number;
+    dueSoon: string | null;
+  }[];
+  memoryCount: number;
+  decisionsDue: number;
+  records: RecordRow[];
+}
+
+async function loadFocusData(env: Env, day: string): Promise<FocusData> {
+  const rows = await env.DB
+    .prepare(
+      `SELECT id, kind, body, due_date, status, importance, effort_minutes, postpone_cost, depends_on,
+              priority_score, updated_at
+       FROM records WHERE status = 'active' AND kind IN ('commitment', 'project')
+       ORDER BY created_at DESC LIMIT 40`,
+    )
+    .all<RecordRow>();
+  const records = rows.results ?? [];
+
+  const projects: ProjectInfo[] = records
+    .filter((r) => r.kind === "project")
+    .map((r) => ({
+      id: r.id,
+      body: r.body,
+      active: r.status === "active",
+      stalled_days: Math.max(0, Math.floor((Date.now() - Date.parse(r.updated_at)) / 86_400_000)),
+    }));
+  const commitments = records.filter((r) => r.kind === "commitment");
+  const focus = rankFocus(commitments, projects, day);
+
+  const overdue = commitments
+    .filter((r) => r.due_date && r.due_date < day)
+    .sort((a, b) => (a.due_date! < b.due_date! ? -1 : 1))
+    .map((r) => ({ id: r.id, body: r.body, due_date: r.due_date! }));
+  const dueToday = commitments
+    .filter((r) => r.due_date === day)
+    .map((r) => ({ id: r.id, body: r.body, due_date: r.due_date! }));
+
+  const projectViews = projects.map((p) => {
+    const linked = commitments.filter((c) => c.depends_on === p.id);
+    const dues = linked.map((c) => c.due_date).filter((d): d is string => !!d).sort();
+    return {
+      id: p.id,
+      body: p.body,
+      status: p.active ? "active" : "inactive",
+      stalled_days: p.stalled_days,
+      openCommitments: linked.length,
+      dueSoon: dues[0] ?? null,
+    };
+  });
+  const stalledProjects = projectViews
+    .filter((p) => p.status === "active" && p.stalled_days > 7)
+    .map((p) => ({ id: p.id, body: p.body, stalled_days: p.stalled_days }));
+
+  const memCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM memory WHERE status = 'active'").first<{ n: number }>();
+  const decCount = await env.DB
+    .prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL AND review_on IS NOT NULL AND review_on <= ?")
+    .bind(day)
+    .first<{ n: number }>();
+
+  return {
+    focus,
+    overdue,
+    dueToday,
+    stalledProjects,
+    projectViews,
+    memoryCount: memCount?.n ?? 0,
+    decisionsDue: decCount?.n ?? 0,
+    records,
+  };
+}
+
+/** Shared day context for views: schedules + exceptions + modes. */
+async function dayContext(env: Env, day: string) {
+  const [schedules, exceptions, modes] = await Promise.all([
+    loadSchedules(env.DB, "active"),
+    loadExceptions(env.DB, day, addDays(day, 14)),
+    loadModes(env.DB),
+  ]);
+  return { schedules, exceptions, modes, dayBlock: composeDay(schedules, exceptions, modes, day) };
+}
+
+async function missionControlView(env: Env, command: string): Promise<string> {
+  const day = todayIST();
+  const data = await loadFocusData(env, day);
+  const ctx = await dayContext(env, day);
+
+  if (command === "focus") {
+    return `Focus — ${day}\n\n${focusLines(data.focus, 5, 3)}`;
+  }
+  if (command === "status") {
+    return composeStatus({
+      day,
+      dayBlock: ctx.dayBlock,
+      focus: data.focus,
+      overdue: data.overdue,
+      decisionsDue: data.decisionsDue,
+      stalledProjects: data.stalledProjects,
+      memoryCount: data.memoryCount,
+    });
+  }
+  if (command === "today") {
+    return composeToday({ day, dayBlock: ctx.dayBlock, dueToday: data.dueToday, focus: data.focus });
+  }
+  if (command === "week") {
+    const due = await env.DB
+      .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND due_date IS NOT NULL AND status = 'active' AND due_date >= ? AND due_date <= ? ORDER BY due_date")
+      .bind(day, addDays(day, 7))
+      .all<{ id: string; body: string; due_date: string }>();
+    return composeWeek(ctx.schedules, ctx.exceptions, ctx.modes, due.results ?? [], day);
+  }
+  // projects
+  return `Projects — ${day}\n\n${composeProjects(data.projectViews)}`;
+}
+
+async function memoryOverview(env: Env): Promise<string> {
+  const rows = await env.DB
+    .prepare("SELECT id, kind, content, corrected_from, updated_at FROM memory WHERE status = 'active' ORDER BY kind, updated_at DESC LIMIT 50")
+    .all<{ id: string; kind: string; content: string; corrected_from: string | null; updated_at: string }>();
+  const list = rows.results ?? [];
+  if (!list.length) return "Memory is empty — tell me a preference or fact and I'll remember it.";
+  const byKind = { fact: [], assumption: [], suggestion: [] } as Record<string, typeof list>;
+  for (const r of list) (byKind[r.kind] ??= []).push(r);
+  const lines: string[] = ["Memory (say 'correct <id> ...' or 'forget <id>' to change):"];
+  for (const kind of ["fact", "assumption", "suggestion"] as const) {
+    if (!byKind[kind]?.length) continue;
+    lines.push("", `${kind.toUpperCase()}S:`);
+    for (const r of byKind[kind]) {
+      lines.push(`- ${r.id}: ${r.content}${r.corrected_from ? ` (corrected ${r.updated_at.slice(0, 10)})` : ""}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+async function reviewOverview(env: Env): Promise<string> {
+  const day = todayIST();
+  const due = await env.DB
+    .prepare(
+      "SELECT id, decided_on, decision, rationale, expected, review_on FROM decisions WHERE outcome IS NULL AND review_on <= ? ORDER BY review_on ASC LIMIT 10",
+    )
+    .bind(day)
+    .all<{ id: string; decided_on: string; decision: string; rationale: string | null; expected: string | null; review_on: string }>();
+  const recent = await env.DB
+    .prepare(
+      "SELECT id, decided_on, decision, outcome, reviewed_at FROM decisions WHERE reviewed_at IS NOT NULL ORDER BY reviewed_at DESC LIMIT 5",
+    )
+    .all<{ id: string; decided_on: string; decision: string; outcome: string; reviewed_at: string }>();
+
+  const lines: string[] = [`Decision review — ${day}`];
+  const dueList = due.results ?? [];
+  if (dueList.length) {
+    lines.push("", "Due for review:");
+    for (const d of dueList) {
+      lines.push(`- ${d.id} (${d.decided_on}): ${d.decision}`);
+      if (d.rationale) lines.push(`  why: ${d.rationale}`);
+      if (d.expected) lines.push(`  expected: ${d.expected}`);
+      lines.push(`  → tell me the outcome and I'll record it`);
+    }
+  } else {
+    lines.push("", "No decisions due for review.");
+  }
+  const recentList = recent.results ?? [];
+  if (recentList.length) {
+    lines.push("", "Recently reviewed:");
+    for (const d of recentList) lines.push(`- ${d.id}: ${d.decision} → ${d.outcome}`);
+  }
+  const openCount = await env.DB
+    .prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL")
+    .first<{ n: number }>();
+  lines.push("", `Open decisions: ${openCount?.n ?? 0} (log new ones by telling me a decision)`);
+  return lines.join("\n");
+}
+
 // M3: AI/tech discovery briefing. Sources: Hacker News top stories (free,
 // no-key API) + the user's tallied interests (M4) as the relevance filter.
 async function runDiscovery(env: Env, force = false): Promise<string> {
@@ -854,9 +1434,16 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
       return r.ok ? ((await r.json()) as { title?: string; url?: string; score?: number; text?: string }) : null;
     }),
   );
-  const headlines = items
+  const stories = items
     .filter((i): i is NonNullable<typeof i> => !!i?.title)
-    .map((i, n) => `${n + 1}. ${i.title}${i.url ? ` — ${i.url}` : ""}`)
+    .map((i) => ({ title: i.title!, url: i.url }));
+
+  // Opportunity radar (Phase 6): rank stories against tracked interests so
+  // matched items reach the model first. Pure function, tested.
+  const interestNames = (interests.results ?? []).map((r) => r.topic);
+  const ranked = rankByInterests(stories, interestNames);
+  const headlines = ranked
+    .map((m, n) => `${n + 1}. ${m.item.title}${m.item.url ? ` — ${m.item.url}` : ""}${m.matched.length ? ` [interest: ${m.matched.join(", ")}]` : ""}`)
     .join("\n");
 
   const messages = [
@@ -882,6 +1469,11 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
       return `failed: empty LLM response`;
     }
     await sendText(env, chatId, `ORBIT discovery — ${today}\n\n${text}`);
+    // Store the last discovery so /discover can replay it without a model call.
+    await env.DB
+      .prepare("INSERT INTO meta (key, value) VALUES ('last_discovery', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+      .bind(text, text)
+      .run();
     await finishRun(env.DB, "discovery", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
@@ -916,6 +1508,17 @@ async function runBriefing(env: Env, force = false): Promise<string> {
     const modes = await loadModes(env.DB);
     const dayBlock = composeDay(schedules, exceptions, modes, today);
 
+    // Priority engine + decision journal context (Phase 2 + 5).
+    const fd = await loadFocusData(env, today);
+    const focusBlock = focusLines(fd.focus, 3, 0);
+    const decisionsDue = await env.DB
+      .prepare("SELECT id, decision, expected FROM decisions WHERE outcome IS NULL AND review_on <= ? ORDER BY review_on ASC LIMIT 5")
+      .bind(today)
+      .all<{ id: string; decision: string; expected: string | null }>();
+    const decisionLines = (decisionsDue.results ?? [])
+      .map((d) => `- ${d.id}: ${d.decision}${d.expected ? ` (expected: ${d.expected})` : ""}`)
+      .join("\n");
+
     const messages = [
       { role: "system", content: SYSTEM_PROMPT },
       {
@@ -924,8 +1527,10 @@ async function runBriefing(env: Env, force = false): Promise<string> {
           `Write today's operations briefing (${today}, Asia/Kolkata). Be concrete and short — max 8 lines. ` +
           `Cover: top priorities, upcoming deadlines, anything that needs attention. Do not invent items; ` +
           `use only what is given. The schedule block below is already shown to the user — do not repeat it, ` +
-          `but DO mention if a priority conflicts with it.\n\n` +
+          `but DO mention if a priority conflicts with it. Mention decisions due for review at the end.\n\n` +
           `SCHEDULE (verbatim):\n${dayBlock}\n\n` +
+          `RANKED FOCUS (scores from the priority engine, already explained — summarize, don't re-explain):\n${focusBlock || "(none)"}\n\n` +
+          `Decisions due for review:\n${decisionLines || "(none)"}\n\n` +
           `Active records:\n${fmtRows(active)}\nUpcoming commitments:\n${dueLines || "(none)"}`,
       },
     ];
@@ -941,6 +1546,124 @@ async function runBriefing(env: Env, force = false): Promise<string> {
     return `sent to ${chatId}`;
   } catch (e) {
     await releaseRun(env.DB, "briefing", today);
+    throw e;
+  }
+}
+
+// ---------- Proactive intelligence (Phase 5) ----------
+
+// Deterministic morning check (06:00 IST): overdue escalation, stalled
+// projects, tomorrow's conflicts, decisions due. NO model call — structure
+// and content are computed, so it costs nothing and can't hallucinate.
+async function runProactive(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const today = todayIST();
+  if (!(await claimRun(env.DB, "proactive", today, force))) return `skipped: proactive already ran on ${today}`;
+
+  try {
+    const fd = await loadFocusData(env, today);
+    const tomorrow = addDays(today, 1);
+    const ctx = await dayContext(env, today);
+    const tomorrowCtx = await dayContext(env, tomorrow);
+
+    const lines: string[] = [];
+    if (fd.overdue.length) {
+      lines.push("OVERDUE — needs a decision today:");
+      for (const o of fd.overdue.slice(0, 5)) lines.push(`- ${o.due_date}: ${o.body} (${o.id})`);
+    }
+    if (fd.stalledProjects.length) {
+      lines.push("", "Stalled projects (>7d quiet):");
+      for (const p of fd.stalledProjects) lines.push(`- ${p.body} — ${p.stalled_days}d (${p.id})`);
+    }
+    const conflicts = findConflictsInBlock(ctx.dayBlock);
+    if (conflicts.length) {
+      lines.push("", "Today's conflicts:");
+      for (const c of conflicts) lines.push(`- ${c}`);
+    }
+    const tomorrowConflicts = findConflictsInBlock(tomorrowCtx.dayBlock);
+    if (tomorrowConflicts.length) {
+      lines.push("", `Conflicts tomorrow (${tomorrow}):`);
+      for (const c of tomorrowConflicts) lines.push(`- ${c}`);
+    }
+    if (fd.decisionsDue) {
+      lines.push("", `Decisions due for review: ${fd.decisionsDue} (/review)`);
+    }
+
+    if (!lines.length) {
+      await finishRun(env.DB, "proactive", today, "quiet");
+      return "quiet: nothing needs attention";
+    }
+    await sendText(env, chatId, `ORBIT check — ${today}\n\n${lines.join("\n")}`);
+    await finishRun(env.DB, "proactive", today, "sent");
+    return `sent to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "proactive", today);
+    throw e;
+  }
+}
+
+/** Pull "! CONFLICT: …" lines out of a composeDay block. */
+function findConflictsInBlock(dayBlock: string): string[] {
+  return dayBlock.split("\n").filter((l) => l.startsWith("! CONFLICT:")).map((l) => l.slice(2));
+}
+
+// Weekly review (Sunday 20:00 IST): deterministic stats + one model call
+// (1 LLM request/week — well inside the free quota).
+async function runWeekly(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const today = todayIST();
+  if (!(await claimRun(env.DB, "weekly", today, force))) return `skipped: weekly already ran on ${today}`;
+
+  try {
+    const weekAgo = addDays(today, -7);
+    const stats = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE created_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ?").bind(today).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NOT NULL AND reviewed_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL").first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM memory WHERE status = 'active'").first<{ n: number }>(),
+    ]);
+    const [added, done, overdue, reviewed, openDec, memCount] = stats.map((s) => s?.n ?? 0);
+
+    const overdueRows = await env.DB
+      .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ? ORDER BY due_date ASC LIMIT 8")
+      .bind(today)
+      .all<{ id: string; body: string; due_date: string }>();
+    const overdueLines = (overdueRows.results ?? [])
+      .map((r) => `- ${r.due_date}: ${r.body} (${r.id})`)
+      .join("\n");
+
+    const weekStats =
+      `Week ${weekAgo} → ${today}\n` +
+      `records added: ${added} · commitments closed: ${done} · overdue open: ${overdue}\n` +
+      `decisions reviewed: ${reviewed} · decisions open: ${openDec} · memory items: ${memCount}`;
+
+    const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
+      {
+        role: "user",
+        content:
+          `Write a short weekly review (max 8 lines, plain text). Cover: what got done, what slipped and why it might ` +
+          `have, and one concrete focus for next week. Do NOT invent events — use only the stats and overdue list ` +
+          `below. If the week was quiet, say so plainly.\n\n${weekStats}\n\nOverdue open:\n${overdueLines || "(none)"}`,
+      },
+    ];
+    const resp = await callLLM(env, messages);
+    const text = resp.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      await releaseRun(env.DB, "weekly", today);
+      return "failed: empty LLM response";
+    }
+    await sendText(env, chatId, `ORBIT weekly review\n\n${weekStats}\n\n${text}`);
+    await finishRun(env.DB, "weekly", today, "sent");
+    return `sent to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "weekly", today);
     throw e;
   }
 }
@@ -981,6 +1704,41 @@ export default {
       }
     }
 
+    // Manual proactive/weekly triggers for testing: /internal/proactive|weekly?key=…[&force=1]
+    if (request.method === "GET" && (url.pathname === "/internal/proactive" || url.pathname === "/internal/weekly")) {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const job = url.pathname.endsWith("proactive") ? runProactive : runWeekly;
+      try {
+        const result = await job(env, url.searchParams.get("force") === "1");
+        return new Response(`${url.pathname.slice(10)} done: ${result}`);
+      } catch (e) {
+        return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // View debug endpoint: /internal/view?cmd=status|today|week|projects|focus|schedule|memory|review
+    if (request.method === "GET" && url.pathname === "/internal/view") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const cmd = url.searchParams.get("cmd") ?? "status";
+      try {
+        const text =
+          cmd === "schedule"
+            ? await scheduleOverview(env)
+            : cmd === "memory"
+              ? await memoryOverview(env)
+              : cmd === "review"
+                ? await reviewOverview(env)
+                : await missionControlView(env, cmd);
+        return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8" } });
+      } catch (e) {
+        return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
       // Reject anything that isn't Telegram (shared secret header).
       if (request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_SECRET) {
@@ -1005,6 +1763,31 @@ export default {
           );
         }
       }
+
+      // Inline button taps (refresh buttons on /status and /today).
+      const cb = update.callback_query;
+      if (cb) {
+        const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
+        if (allowed.includes(String(cb.from.id)) && cb.data?.startsWith("refresh:")) {
+          ctx.waitUntil(
+            (async () => {
+              await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+              const command = cb.data!.slice("refresh:".length);
+              const chatId = cb.message?.chat.id ?? 0;
+              if (chatId) {
+                const view = await missionControlView(env, command);
+                const markup = {
+                  inline_keyboard: [[{ text: "↻ Refresh", callback_data: `refresh:${command}` }]],
+                };
+                await sendText(env, chatId, view, markup);
+              }
+            })().catch((e) => console.error("callback", e)),
+          );
+        } else {
+          // Always acknowledge, even for ignored taps, or the spinner sticks.
+          ctx.waitUntil(tg(env, "answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {}));
+        }
+      }
       return new Response("ok");
     }
 
@@ -1012,11 +1795,17 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    // Two crons, two briefings: ops briefing at 02:30 UTC, discovery at 14:30 UTC
-    // (spaced apart so the free-model 50/day quota isn't hit twice at once).
-    // Idempotent: each job claims its IST day in cron_runs before running.
-    if (controller.cron === "30 14 * * *") {
+    // Four crons, quota-aware: briefing 02:30 UTC (08:00 IST), discovery
+    // 14:30 UTC (20:00 IST) — LLM jobs spaced 12h apart. Proactive 00:30 UTC
+    // (06:00 IST) is deterministic (free). Weekly review Sunday 14:00 UTC
+    // (20:00 IST) costs 1 LLM call/week. All idempotent via cron_runs.
+    const cron = controller.cron;
+    if (cron === "30 14 * * *") {
       ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));
+    } else if (cron === "30 0 * * *") {
+      ctx.waitUntil(runProactive(env).then((r) => console.log("proactive:", r)));
+    } else if (cron === "0 14 * * 7") {
+      ctx.waitUntil(runWeekly(env).then((r) => console.log("weekly:", r)));
     } else {
       ctx.waitUntil(runBriefing(env).then((r) => console.log("briefing:", r)));
     }
