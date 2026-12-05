@@ -9,16 +9,20 @@ manually maintain a second brain.
 
 ## Status
 
-All milestones complete (2026-12-04).
+ORBIT 2.0 in progress — see `docs/assessment.md` for the roadmap.
 
-| Milestone | Scope | Status |
+| Phase | Scope | Status |
 |---|---|---|
-| 1 | Telegram connectivity, cloud availability, persistent memory, capture | ✅ |
-| 2 | Daily personal operations briefing (08:00 IST) | ✅ |
-| 3 | Daily AI/tech discovery briefing (20:00 IST) | ✅ |
-| 4 | Interest tracking from repeated research | ✅ |
-| 5 | Deadline prioritization with overdue detection | ✅ |
-| 6 | Read-only source integration (`fetch_url`) | ✅ |
+| v1 | Telegram, cloud, memory, capture, briefings, interests, deadlines, fetch | ✅ (frozen in `orbit-v1/`) |
+| 2.0-1 | Recurring schedules, exceptions, operating modes, IST fix, migrations, tests | ✅ |
+| 2.0-2 | Intelligent priority engine | ⬜ |
+| 2.0-3 | Contextual memory + decision journal | ⬜ |
+| 2.0-4 | Mission Control (`/status`, `/today`, `/week`, inline buttons) | ⬜ |
+| 2.0-5 | Briefings v2 + proactive alerts + weekly review | ⬜ |
+| 2.0-6 | Connectors + opportunity radar | ⬜ |
+
+Run tests: `cd bot && npm test` (40 unit tests, vitest).
+Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 
 ## Architecture
 
@@ -60,9 +64,12 @@ Orbit/
 ## Operating it
 
 - Chat: Telegram bot, allowlisted to a single user.
-- Commands: `/start`, `/export`, `/interests`.
+- Commands: `/start`, `/export`, `/interests`, `/schedule`.
+- Schedules are captured naturally: "school every weekday until 2:30",
+  "unavailable this Sunday", "switch to exam mode until the 20th".
 - Briefings: cron at 02:30 and 14:30 UTC; manual triggers at
-  `/internal/briefing` and `/internal/discovery` (key-protected).
+  `/internal/briefing` and `/internal/discovery` (key-protected; `&force=1`
+  bypasses the once-per-day idempotency ledger).
 - Deploy changes: `cd bot && npx wrangler deploy`.
 - Backups: `scripts/backup.ps1`, run daily at 21:00 via Scheduled Task
   `ORBIT-Daily-Backup`.

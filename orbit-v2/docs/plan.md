@@ -5,6 +5,33 @@ Each milestone is tested end-to-end before the next begins.
 **All milestones 1–6 complete (2026-12-04)** on the serverless architecture
 (Cloudflare Workers + D1 + OpenRouter free models); see docs/architecture.md.
 
+**ORBIT 2.0:** see docs/assessment.md for the architecture assessment and
+phased roadmap. Phase 1 (recurring schedules) shipped 2026-12-05 —
+status below.
+
+## ORBIT 2.0 phases
+
+### Phase 1 — Recurring schedule infrastructure ✅ (2026-12-05)
+- Migrations `0001_baseline`, `0002_schedules` applied to live D1.
+- Tables: `schedules`, `schedule_exceptions`, `operating_modes`, `cron_runs`.
+- Tools: save_schedule, update_schedule (old→new diff echo), search_schedules,
+  add_exception, set_mode. `/schedule` command.
+- Fixed: UTC→IST dates (P2), cron idempotency (P3), migration tracking (P4),
+  40 unit tests (P5), export/backup covers new tables (P7/P11).
+- Live-tested: 4 conversational captures (routine/event/exception/mode),
+  update round-trip with diff, briefing idempotency (skip + force),
+  regression of all v1 features (capture/search/export/interests).
+
+### Phase 2 — Intelligent priority engine ⬜
+- `priority.ts` + scoring tests already written (see bot/src/priority.ts).
+- Remaining: record columns (importance/effort/depends_on/postpone_cost),
+  LLM tool to set them, `/focus` command, briefing integration, prompt split.
+
+### Phase 3 — Contextual memory + decision journal ⬜
+### Phase 4 — Mission Control (`/status`, `/today`, `/week`, inline buttons) ⬜
+### Phase 5 — Briefings v2 + proactive alerts + weekly review ⬜
+### Phase 6 — Connectors + opportunity radar ⬜
+
 ## Milestone 1 — Telegram, cloud, persistent memory, capture (current)
 
 1. ✅ Inspect Hermes docs and local environment.
