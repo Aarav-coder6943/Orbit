@@ -9,20 +9,20 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 2.0 complete — all phases shipped 2026-12-05. See `docs/assessment.md`
-for the roadmap and `docs/plan.md` for per-phase details.
+ORBIT 3.0 in progress — evolving from tracking to execution.
+See `docs/v3-plan.md` for the v3 roadmap and `docs/plan.md` for v2 details.
 
 | Phase | Scope | Status |
 |---|---|---|
 | v1 | Telegram, cloud, memory, capture, briefings, interests, deadlines, fetch | ✅ (frozen in `orbit-v1/`) |
-| 2.0-1 | Recurring schedules, exceptions, operating modes, IST fix, migrations, tests | ✅ |
-| 2.0-2 | Intelligent priority engine (explainable, `/focus`) | ✅ |
-| 2.0-3 | Contextual memory + decision journal (`/memory`, `/review`) | ✅ |
-| 2.0-4 | Mission Control (`/status`, `/today`, `/week`, `/projects`, refresh buttons) | ✅ |
-| 2.0-5 | Briefings v2 + proactive alerts + weekly review | ✅ |
-| 2.0-6 | Connectors (RSS, GitHub) + opportunity radar (`/discover`) | ✅ |
+| 2.0 | Priority engine, memory, decision journal, Mission Control, briefings v2, connectors, radar | ✅ (frozen in `orbit-v2/`) |
+| 3.0-1 | Adaptive day planner: free blocks, priority allocation, versioned plans, `/plan` | ✅ |
+| 3.0-2 | Project intelligence: milestones, subtasks, honest progress, health | ⬜ |
+| 3.0-3 | Mission mode: `/mission`, primary objective, inline buttons | ⬜ |
+| 3.0-4 | Intelligent follow-ups: nudges, postponement detection, quiet hours | ⬜ |
+| 3.0-5 | Smart capture classification + personal analytics | ⬜ |
 
-Run tests: `cd bot && npm test` (54 unit tests, vitest).
+Run tests: `cd bot && npm test` (74 unit tests, vitest).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 
 ## Architecture
@@ -77,6 +77,7 @@ Orbit/
 | `/focus` | Top 5 ranked by the priority engine, with per-factor explanations |
 | `/projects` | Projects with open commitments, stalls, next due |
 | `/schedule` | Full schedule view: day, recurring, exceptions, mode, conflicts |
+| `/plan` | Today's day plan: fixed commitments, time-blocked tasks, progress (versioned) |
 | `/memory` | Inspect remembered facts/assumptions/suggestions |
 | `/review` | Decision journal: due reviews + recently reviewed |
 | `/discover` | On-demand discovery briefing (once/day, then replays stored one) |
@@ -103,4 +104,4 @@ Orbit/
   `/internal/proactive`, `/internal/weekly`, `/internal/view?cmd=…`.
 - Deploy changes: `cd bot && npx wrangler deploy`.
 - Backups: `scripts/backup.ps1`, run daily at 21:00 via Scheduled Task
-  `ORBIT-Daily-Backup` (dumps all 11 D1 tables to OneDrive).
+  `ORBIT-Daily-Backup` (dumps all 13 D1 tables to OneDrive).

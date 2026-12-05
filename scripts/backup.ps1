@@ -37,7 +37,7 @@ try {
     $botDir = Join-Path $orbitRoot "bot"
     $tables = @("records", "messages", "interests", "meta", "counters",
                 "schedules", "schedule_exceptions", "operating_modes", "cron_runs",
-                "memory", "decisions")
+                "memory", "decisions", "plans", "plan_items")
     $d1Dir = Join-Path $oneDriveBackup "d1"
     New-Item -ItemType Directory -Force -Path $d1Dir | Out-Null
     foreach ($t in $tables) {

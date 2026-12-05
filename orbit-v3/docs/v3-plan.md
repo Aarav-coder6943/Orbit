@@ -57,7 +57,7 @@ mission built on planner, follow-ups after mission semantics exist.
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1 | Adaptive day planner: free-block computation, deterministic allocation, versioned persistence, NL interaction, `/plan` | this document |
+| 1 | Adaptive day planner: free-block computation, deterministic allocation, versioned persistence, NL interaction, `/plan` | ✅ shipped 2026-12-05 |
 | 2 | Project intelligence: milestones, subtasks, next actions, honest progress, health/blockers | ⬜ |
 | 3 | Mission mode: `/mission`, primary objective, inline buttons, execution UI | ⬜ |
 | 4 | Intelligent follow-ups: due/nudge/reschedule, postponement detection, quiet hours, idempotent | ⬜ |
