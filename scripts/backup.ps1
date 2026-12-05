@@ -35,7 +35,8 @@ try {
     # 3. Dump the live D1 store (the serverless bot's database) to JSON.
     #    wrangler must be reachable; it lives in bot/node_modules.
     $botDir = Join-Path $orbitRoot "bot"
-    $tables = @("records", "messages", "interests", "meta", "counters")
+    $tables = @("records", "messages", "interests", "meta", "counters",
+                "schedules", "schedule_exceptions", "operating_modes", "cron_runs")
     $d1Dir = Join-Path $oneDriveBackup "d1"
     New-Item -ItemType Directory -Force -Path $d1Dir | Out-Null
     foreach ($t in $tables) {

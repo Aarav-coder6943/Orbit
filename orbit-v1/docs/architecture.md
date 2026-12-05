@@ -1,0 +1,75 @@
+# ORBIT Architecture
+
+## Goal
+
+A Telegram-accessible AI operations manager that maintains structured knowledge
+about projects, interests, research, commitments and deadlines, running in the
+cloud independent of any personal laptop.
+
+## Design: serverless webhook bot (no always-on process)
+
+The original plan used Hermes Agent's polling gateway on a free VM. Hosting that
+fit the constraints ($0, no payment method, always-on) proved impossible, so the
+bot was rebuilt as a Cloudflare Worker: Telegram **pushes** updates to a webhook
+instead of a process polling for them. The Worker runs only while handling a
+message, then sleeps — no server, no gateway, no laptop dependency.
+
+| Requirement | Provided by |
+|---|---|
+| Telegram interface | Webhook (`POST /telegram/webhook`, secret-header checked) |
+| Conversational memory | `messages` table in D1, capped at 24 msgs/chat |
+| Persistent structured DB | D1 (SQLite) tables: `records`, `interests`, `counters`, `meta` |
+| Daily briefings | Worker cron `30 2 * * *` UTC (08:00 IST) → ops briefing |
+| Discovery briefing (M3) | Worker cron `30 14 * * *` UTC (20:00 IST) → AI/tech stories |
+| Interest tracking (M4) | `log_interest` tool tallies topics; feeds the discovery briefing |
+| Deadlines & prioritization (M5) | `commitment` records with `due_date`; briefings mark `[OVERDUE]` |
+| Read-only integrations (M6) | `fetch_url` tool: public http(s) GET, size/time bounded, text only |
+| Backups & export | `/export` command + nightly D1 dump to OneDrive (backup.ps1) |
+| Credential protection | Cloudflare Worker secrets; never in this repository |
+
+## Components
+
+```
+Telegram ──push──▶ Worker (orbit-bot.aaravdevs.workers.dev)
+                     ├── webhook handler → LLM tool-loop (OpenRouter free models)
+                     ├── D1 database "orbit" (structured store)
+                     └── cron → ops briefing / discovery briefing ──▶ Telegram
+Local: scripts/backup.ps1 (daily 21:00) → git + OneDrive mirror + D1 JSON dump
+```
+
+- **`bot/src/index.ts`** — webhook, tool loop (`save_record`, `search_records`,
+  `list_records`, `log_interest`, `fetch_url`), briefings, cron dispatch.
+- **`bot/schema.sql`** — D1 schema.
+- **Models**: `nvidia/nemotron-3-ultra-550b-a55b:free` primary,
+  `nvidia/nemotron-3.5-super-vl:free` fallback (both verified for tool-calling;
+  reasoning models that return empty content are rejected and retried).
+  Free tier: 50 requests/day — briefings are spaced to avoid collisions.
+
+## Data separation
+
+- **Conversational memory** (`messages`): ephemeral context for multi-turn
+  replies. Truncated to the newest 48 rows per chat.
+- **Structured store** (`records`): durable facts with stable sequential ids
+  (`orbit-capture-0001`…). Never invented: `due_date` is only ever set from an
+  explicit user-stated date (prompt rule + format guard).
+- **`interests`**: tallied research topics, used to filter discovery stories.
+
+## Security model
+
+- Allowlist: only telegram id `9023380742` is processed; everyone else ignored.
+- Webhook rejects requests missing the Telegram `secret_token` header (403).
+- Briefing/test endpoints require `BRIEFING_KEY` (403 otherwise).
+- `fetch_url` is read-only: http(s) only, 8s timeout, 100 KB cap, tags stripped.
+- No write access to any external system.
+- Credentials live only in Worker secrets (wrangler `secret put`).
+
+## Evolution log
+
+1. **Hermes + file store** (milestone 1 original): worked locally, but the
+   polling gateway required an always-on host — no free host without a payment
+   method existed (Oracle/Fly need cards, Serv00 had a 72h queue, HF Spaces
+   needs a paid plan, Cloudflare Containers are paid).
+2. **Serverless Worker** (current): same bot token, same store semantics, same
+   $0 models — no hosting problem. ~700 lines of bot code replaced the gateway.
+   The Hermes laptop gateway was stopped and its startup hook removed before the
+   webhook was registered (Telegram allows only one delivery mode per bot).
