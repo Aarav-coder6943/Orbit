@@ -258,7 +258,7 @@ Desktop voice (Phase 6), wake word, TTS replies, task ledger, watchtower.
 - [x] 5. STT/TTS options — Workers AI whisper (chosen), MeloTTS/Piper, faster-whisper local
 - [x] 6. n8n evaluation — webhook + header auth + REST; coordinator role
 - [x] 7. Cloudflare infra reviewed — free tier, 4/5 crons, D1/Workers AI limits
-- [x] 8. Backup & GitHub security — backups verified; **no secrets in history**; GitHub remote does not exist yet (to be created, private)
+- [x] 8. Backup & GitHub security — backups verified; **no secrets in history** (confirmed by gitleaks + manual scans); private GitHub repo created & pushed; gitleaks pre-commit hook installed
 - [x] 9. Reusable components identified (§3)
 - [x] 10. Risks identified (§7)
 
@@ -267,8 +267,8 @@ Desktop voice (Phase 6), wake word, TTS replies, task ledger, watchtower.
 2. ~~Create private GitHub repo now?~~ → **Yes, set up now** (after `.gitignore` hardening; `gh` CLI install required)
 3. ~~Folder layout~~ → **`orbit-v4/` workspace + tidy root** (full copy of `orbit-v3/`, deploy switches to `orbit-v4/bot`; root keeps `scripts/`, `orbit/` store, new README)
 
-**Pre-flight hardening (before the first push):**
-- Expand `.gitignore`: `.env*`, `*.env`, `.dev.vars*`, `*.json` D1-dump pattern (dumps currently live outside the repo in OneDrive, but `git add -A` would grab one dropped in-tree)
-- Add `orbit-v4/bot/.env.example` documenting required variables (no values)
-- Verify `git status --ignored` shows no unexpected entries, then create the **private** repo and push `main` with existing history intact
-- Enable GitHub secret scanning + push protection on the new repo (free for private repos)
+**Pre-flight hardening — completed 2026-12-06:**
+- ✅ Expanded `.gitignore`: `.env*`/`*.env`/`.dev.vars*`, `*.key`/`*.pem`, D1-dump dirs, `!.env.example` exception
+- ✅ Added `orbit-v4/bot/.env.example` (secret names only, no values)
+- ✅ Private repo created: **https://github.com/Aarav-coder6943/Orbit** — all 13 commits pushed, `main` tracks `origin/main`
+- ⚠️ GitHub secret scanning + push protection **not available**: private repos require GitHub Advanced Security (paid). Free substitute installed instead: **gitleaks** full-history scan (clean, 13 commits) + verified pre-commit hook (blocks staged secrets, `--no-verify` escape hatch documented)
