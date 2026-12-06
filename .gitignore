@@ -1,7 +1,33 @@
-# No credentials live in this repo (API keys stay in %LOCALAPPDATA%\hermes\.env).
+# No credentials live in this repo (API keys stay in %LOCALAPPDATA%\hermes\.env
+# and in Cloudflare Worker secrets).
 # Ignore OS noise only.
 Thumbs.db
 Desktop.ini
 
 # Local run log from the backup script
 scripts/backup.log
+
+# Secrets — never commit (see .env.example for expected names)
+.env
+.env.*
+*.env
+!.env.example
+.dev.vars
+.dev.vars.*
+*.key
+*.pem
+
+# Data exports — D1 dumps / backups must stay outside the repo
+# (the backup script writes them to OneDrive, not here)
+*.sql.gz
+d1-backup/
+ORBIT-backup/
+
+# Node / Wrangler local state (per-bot .gitignore also covers these)
+node_modules/
+.wrangler/
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store

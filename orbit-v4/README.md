@@ -1,0 +1,115 @@
+# ORBIT
+
+Cloud-hosted personal AI operations manager, running as a serverless Telegram
+bot on Cloudflare Workers.
+
+ORBIT maintains structured knowledge about projects, interests, research,
+commitments and deadlines — reachable from Telegram — so you never have to
+manually maintain a second brain.
+
+## Status
+
+ORBIT 3.0 complete — evolved from tracking to execution.
+See `docs/v3-plan.md` for the v3 roadmap and `docs/plan.md` for v2 details.
+
+| Phase | Scope | Status |
+|---|---|---|
+| v1 | Telegram, cloud, memory, capture, briefings, interests, deadlines, fetch | ✅ (frozen in `orbit-v1/`) |
+| 2.0 | Priority engine, memory, decision journal, Mission Control, briefings v2, connectors, radar | ✅ (frozen in `orbit-v2/`) |
+| 3.0-1 | Adaptive day planner: free blocks, priority allocation, versioned plans, `/plan` | ✅ 2026-12-05 |
+| 3.0-2 | Project intelligence: milestones, subtasks, honest progress, health | ✅ 2026-12-06 |
+| 3.0-3 | Mission mode: `/mission`, primary objective, inline buttons | ✅ 2026-12-06 |
+| 3.0-4 | Intelligent follow-ups: nudges, postponement detection, quiet hours | ✅ 2026-12-06 |
+| 3.0-5 | Smart capture classification + personal analytics | ✅ 2026-12-06 |
+
+Run tests: `cd bot && npm test` (130 unit tests, vitest).
+Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
+
+## Architecture
+
+Telegram **pushes** messages to a webhook; the Worker runs only while handling
+a message, then sleeps — no server, no gateway, no laptop dependency.
+
+```
+Telegram ──push──▶ Worker (orbit-bot.aaravdevs.workers.dev)
+                     ├── LLM tool-loop (OpenRouter free models)
+                     ├── D1 database "orbit" (structured store)
+                     └── cron → ops briefing / discovery briefing ──▶ Telegram
+```
+
+```
+Orbit/
+├── README.md            ← this file
+├── docs/
+│   ├── architecture.md  ← current architecture + evolution log
+│   ├── plan.md          ← milestone plan (all ✅)
+│   └── deploy-serv00.md ← obsolete (pre-serverless deployment plan)
+├── bot/                 ← the serverless bot
+│   ├── src/index.ts     ← webhook, tool-loop, briefings, cron
+│   ├── schema.sql       ← D1 schema (records, messages, interests, meta)
+│   └── wrangler.jsonc   ← deploy config + cron triggers
+├── orbit/               ← original markdown store (milestone 1, now superseded by D1)
+└── scripts/backup.ps1   ← daily git + OneDrive mirror + D1 JSON dump
+```
+
+## Principles
+
+- Structured data (`records`, `interests`) lives in D1, separate from
+  conversational memory (`messages`).
+- Never silently invent deadlines — `due_date` is only ever recorded from an
+  explicit user-stated date.
+- No write access to external systems; integrations are read-only.
+- Credentials live only in Worker secrets, never in this repository.
+- Backups: `/export` on demand, plus a nightly D1 dump to OneDrive.
+
+## Operating it
+
+- Chat: Telegram bot, allowlisted to a single user.
+
+### Commands
+
+| Command | What it shows |
+|---|---|
+| `/start` | Greeting |
+| `/status` | Mode + day schedule + top focus + overdue + stalled + counts (↻ refresh button) |
+| `/today` | Today's schedule, due-today, do-these-next (↻ refresh button) |
+| `/week` | 7-day agenda with deadlines on their days |
+| `/focus` | Top 5 ranked by the priority engine, with per-factor explanations |
+| `/projects` | Projects with health (blocked/overdue/stalled/on-track), honest progress %, next action |
+| `/schedule` | Full schedule view: day, recurring, exceptions, mode, conflicts |
+| `/plan` | Today's day plan: fixed commitments, time-blocked tasks, progress (versioned) |
+| `/mission` | Execution view: primary objective, progress, ✓/⏭ inline buttons |
+| `/stats` | Personal analytics: completion, priority mix, effort accuracy, weekday pattern |
+| `/memory` | Inspect remembered facts/assumptions/suggestions |
+| `/review` | Decision journal: due reviews + recently reviewed |
+| `/discover` | On-demand discovery briefing (once/day, then replays stored one) |
+| `/interests` | Tracked research interests |
+| `/export` | Export of all records |
+
+- Natural language does the rest: capture facts ("capture this: …"), set
+  priorities ("physics assignment is critical, due tomorrow, ~2 hours"),
+  remember preferences ("remember that I study best in the morning"),
+  log decisions ("I'm going with X because Y"), read feeds/repos.
+- Smart capture tags each save with a category and `explicit` vs `inferred`
+  basis; inferred items can never carry a due date or effort estimate.
+- Follow-up replies: the daily digest accepts "done" / "not relevant" for any
+  item it lists.
+- Schedules are captured naturally: "school every weekday until 2:30",
+  "unavailable this Sunday", "switch to exam mode until the 20th".
+
+### Scheduled jobs (all idempotent via `cron_runs`, `&force=1` overrides)
+
+| UTC | IST | Job |
+|---|---|---|
+| 00:30 daily | 06:00 | Proactive check (deterministic, free): overdue, stalls, conflicts |
+| 02:30 daily | 08:00 | Operations briefing + follow-up digest (briefing = 1 model call; follow-ups deterministic) |
+| 14:00 Sun | 20:00 Sun | Weekly review (stats + 1 model call) |
+| 14:30 daily | 20:30 | Discovery briefing (interest-ranked radar) |
+
+- Manual triggers (key-protected): `/internal/briefing`, `/internal/discovery`,
+  `/internal/proactive`, `/internal/weekly`, `/internal/followups`,
+  `/internal/plan`, `/internal/view?cmd=…` (schedule|memory|review|plan|
+  mission|stats|projects).
+- Deploy changes: `cd bot && npx wrangler deploy`.
+- Backups: `scripts/backup.ps1`, run daily at 21:00 via Scheduled Task
+  `ORBIT-Daily-Backup` (dumps all 15 D1 tables to OneDrive).
