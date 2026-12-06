@@ -16,14 +16,13 @@ import {
   type ScheduleException,
   type OperatingMode,
 } from "./schedule";
-import { scoreRecord, explainPriority } from "./priority";
+import { scoreRecord, explainPriority, bandOfScore } from "./priority";
 import {
   rankFocus,
   focusLines,
   composeStatus,
   composeToday,
   composeWeek,
-  composeProjects,
   rankByInterests,
   type ScoreableRecord,
   type ProjectInfo,
@@ -37,6 +36,28 @@ import {
   type TaskCandidate,
   type TimeRange,
 } from "./planner";
+import {
+  projectProgress,
+  projectHealth,
+  nextAction,
+  composeProjectDetail,
+  composeProjectSummaries,
+  type Milestone,
+  type ProjectTask,
+  type ProjectSummary,
+} from "./projects";
+import { buildMission, composeMission, missionMarkup, type MissionTask } from "./mission";
+import { selectFollowups, composeFollowupMessage, type FollowupTarget } from "./followups";
+import {
+  validateCapture,
+  plannedVsCompleted,
+  priorityDistribution,
+  effortAccuracy,
+  completionByWeekday,
+  composeStats,
+  CAPTURE_CATEGORIES,
+  type PlanItemStat,
+} from "./analytics";
 
 export interface Env {
   DB: D1Database;
@@ -129,7 +150,47 @@ Day planning (adaptive planner):
   plan_day(revise=true, reason=...) to re-place the remaining work.
 - "Reorganise my remaining day" → plan_day(revise=true, from_time=now,
   reason=...). Revisions always need a short reason (what changed).
-- get_plan shows any date's active plan. The /plan command shows today's.`;
+- get_plan shows any date's active plan. The /plan command shows today's.
+
+Project intelligence:
+- Projects gain milestones: "add milestone X to project Y" → add_milestone
+  (search_records first if you need the project id). Milestones only mark
+  real progress — never mark one done without the user saying so.
+- project_detail returns health, honest progress (null until items are
+  tracked), milestones and the derived next action. Progress percentages are
+  computed from tracked items only — never claim a % the tool didn't return.
+- Subtasks: link a task to its parent with set_priority(depends_on=...) only
+  for real blockers; blocker notes are user-stated only (blocker field).
+
+Mission mode (/mission):
+- /mission is the execution view: primary objective, supporting objectives,
+  effort, progress. It is built from the day plan — deterministic, no model.
+- Its buttons mark the primary item done/postponed and refresh. When the
+  user says "done with X" or "I couldn't do X" in chat, use update_plan_item
+  then plan_day(revise=true, reason=...) — same as the planner rules.
+
+Smart capture (classify everything you save):
+- Set category on save_record: idea (thoughts), task (actionable, no stated
+  date), commitment (deadline — requires an explicit user-stated date),
+  project_update (progress note), reference (links/articles), capture (plain
+  fact). Route interests via log_interest and preferences via save_memory
+  instead of save_record when those fit better.
+- Set basis="explicit" when the user said it; basis="inferred" only for
+  classification guesses. NEVER pass a due_date or effort with basis=inferred
+  — the tool rejects it. Never derive a deadline from context.
+- If a message is ambiguous (task vs idea? is that a deadline?), ask ONE
+  short clarifying question before saving instead of guessing.
+- When the user reports how long something actually took, pass
+  actual_minutes to update_plan_item — that feeds effort analytics.
+
+Follow-ups (daily digest, sent by cron — you never send nudges yourself):
+- The digest asks: done, postpone, or still relevant? On a reply:
+  "done" → search_records to find it, then set_record_status(done), plus
+  update_plan_item(done) if it has a plan item today.
+  "postpone to X" → update_plan_item(postponed) then plan_day(revise=true,
+  reason=...); change the deadline only if the user states a new date.
+  "not relevant anymore" → set_record_status(archived) and confirm.
+- Keep replies to follow-ups short and factual.`;
 
 const TOOLS = [
   {
@@ -137,7 +198,7 @@ const TOOLS = [
     function: {
       name: "save_record",
       description:
-        "Save a record to the ORBIT store. kind=capture for facts, project for projects, commitment for deadlines (due_date only if user explicitly stated the date).",
+        "Save a record to the ORBIT store. kind=capture for facts, project for projects, commitment for deadlines (due_date only if user explicitly stated the date). Set category to classify it (idea/task/commitment/project_update/reference/capture) and basis=explicit when the user said it.",
       parameters: {
         type: "object",
         properties: {
@@ -145,6 +206,16 @@ const TOOLS = [
           body: { type: "string", description: "Verbatim content to store" },
           project: { type: "string", description: "Optional project id this belongs to" },
           due_date: { type: "string", description: "YYYY-MM-DD, ONLY if the user explicitly stated this date" },
+          category: {
+            type: "string",
+            enum: ["idea", "task", "commitment", "project_update", "interest", "memory", "reference", "capture"],
+            description: "classification of the content",
+          },
+          basis: {
+            type: "string",
+            enum: ["explicit", "inferred"],
+            description: "explicit = user stated it; inferred = you classified it. Inferred never carries dates/effort.",
+          },
         },
         required: ["kind", "body"],
       },
@@ -476,15 +547,77 @@ const TOOLS = [
     function: {
       name: "update_plan_item",
       description:
-        "Mark a plan item done/postponed/skipped after the user reports what happened. Never rewrites times — follow up with plan_day(revise=true) to re-place remaining work.",
+        "Mark a plan item done/postponed/skipped after the user reports what happened. Pass actual_minutes when the user says how long it really took. Never rewrites times — follow up with plan_day(revise=true) to re-place remaining work.",
       parameters: {
         type: "object",
         properties: {
           item_id: { type: "integer", description: "plan_items.id from the plan view" },
           status: { type: "string", enum: ["done", "postponed", "skipped"] },
           note: { type: "string", description: "short reason, e.g. 'ran out of time'" },
+          actual_minutes: { type: "integer", description: "self-reported actual effort, only if the user stated it" },
         },
         required: ["item_id", "status"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "add_milestone",
+      description:
+        "Add a milestone to a project (search_records for the project id first). Milestones are user-stated steps — never invent them or their dates.",
+      parameters: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "project record id (orbit-project-…)" },
+          title: { type: "string", description: "short milestone name" },
+          due_date: { type: "string", description: "YYYY-MM-DD, only if user explicitly stated" },
+        },
+        required: ["project_id", "title"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_milestone",
+      description: "Mark a milestone done or reopen it — only on the user's word.",
+      parameters: {
+        type: "object",
+        properties: {
+          milestone_id: { type: "string", description: "orbit-ms-… id from project_detail" },
+          status: { type: "string", enum: ["active", "done"] },
+        },
+        required: ["milestone_id", "status"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "project_detail",
+      description:
+        "Full project view: health, honest progress (null = nothing tracked), milestones, derived next action, open tasks. Read-only.",
+      parameters: {
+        type: "object",
+        properties: { project_id: { type: "string" } },
+        required: ["project_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_record_status",
+      description:
+        "Close or reopen a record: done (finished), archived (no longer relevant), active (reopened). Use when the user reports an outcome.",
+      parameters: {
+        type: "object",
+        properties: {
+          record_id: { type: "string", description: "orbit-… id" },
+          status: { type: "string", enum: ["active", "done", "archived"] },
+        },
+        required: ["record_id", "status"],
       },
     },
   },
@@ -567,7 +700,13 @@ async function saveRecord(
   source: string,
   project?: string,
   dueDate?: string,
+  category?: string,
+  basis?: string,
 ): Promise<string> {
+  // Smart-capture gate: classification must be a known category, and a date or
+  // effort figure may never ride in on inferred basis (spec hard rule).
+  const gate = validateCapture({ category, basis, due_date: dueDate });
+  if (gate) return gate;
   // Guard: refuse a due_date the caller didn't justify — the prompt forbids inventing
   // dates; this is the belt-and-braces check (format + explicit whitelist via meta).
   if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) dueDate = undefined;
@@ -575,10 +714,10 @@ async function saveRecord(
   const now = new Date().toISOString();
   await env.DB
     .prepare(
-      `INSERT INTO records (id, kind, body, project, due_date, source, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+      `INSERT INTO records (id, kind, body, project, due_date, source, status, created_at, updated_at, category, basis)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
     )
-    .bind(id, kind, body, project ?? null, dueDate ?? null, source, now, now)
+    .bind(id, kind, body, project ?? null, dueDate ?? null, source, now, now, category ?? null, basis ?? null)
     .run();
   return id;
 }
@@ -818,6 +957,7 @@ interface RecordRow extends ScoreableRecord {
   status: string;
   project: string | null;
   updated_at: string;
+  blocker?: string | null; // migration 0006 column
 }
 
 async function setPriority(env: Env, a: Record<string, unknown>): Promise<string> {
@@ -1058,6 +1198,7 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promis
 }
 
 function toolResult(id: string, name: string, output: string) {
+  console.log(`tool ${name} -> ${output.slice(0, 400)}`);
   return { role: "tool", tool_call_id: id, name, content: output };
 }
 
@@ -1116,6 +1257,17 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  if (trimmed === "/mission") {
+    const { text, markup } = await missionViewFor(env);
+    await sendText(env, chatId, text, markup);
+    return;
+  }
+
+  if (trimmed === "/stats") {
+    await sendText(env, chatId, await statsView(env));
+    return;
+  }
+
   // ---------- Mission Control commands (Phases 2-5) — all deterministic ----------
 
   if (trimmed === "/focus" || trimmed === "/status" || trimmed === "/today" || trimmed === "/week" || trimmed === "/projects") {
@@ -1170,7 +1322,7 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
           try {
             const args = JSON.parse(call.function.arguments || "{}");
             if (call.function.name === "save_record") {
-              const id = await saveRecord(env, args.kind as RecordKind, args.body, source, args.project, args.due_date);
+              const id = await saveRecord(env, args.kind as RecordKind, args.body, source, args.project, args.due_date, args.category as string | undefined, args.basis as string | undefined);
               output = `saved as ${id}`;
             } else if (call.function.name === "search_records") {
               output = fmtRows(await searchRecords(env.DB, args.query, args.kind));
@@ -1229,6 +1381,14 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
               output = isValidDate(d) ? await planViewFor(env, d) : "error: date must be YYYY-MM-DD";
             } else if (call.function.name === "update_plan_item") {
               output = await updatePlanItem(env, args);
+            } else if (call.function.name === "add_milestone") {
+              output = await addMilestone(env, args);
+            } else if (call.function.name === "update_milestone") {
+              output = await updateMilestone(env, args);
+            } else if (call.function.name === "project_detail") {
+              output = await projectDetail(env, String(args.project_id ?? ""));
+            } else if (call.function.name === "set_record_status") {
+              output = await setRecordStatus(env, args);
             } else {
               output = `unknown tool ${call.function.name}`;
             }
@@ -1436,8 +1596,8 @@ async function missionControlView(env: Env, command: string): Promise<string> {
       .all<{ id: string; body: string; due_date: string }>();
     return composeWeek(ctx.schedules, ctx.exceptions, ctx.modes, due.results ?? [], day);
   }
-  // projects
-  return `Projects — ${day}\n\n${composeProjects(data.projectViews)}`;
+  // projects — upgraded view: health, honest progress, next action
+  return projectSummaries(env, day);
 }
 
 async function memoryOverview(env: Env): Promise<string> {
@@ -1755,17 +1915,353 @@ async function updatePlanItem(env: Env, a: Record<string, unknown>): Promise<str
   if (!row) return `error: no active plan item ${id}`;
   if (row.kind === "fixed") return "error: fixed schedule items are not plan tasks (use schedule tools to change those)";
   const note = a.note != null ? String(a.note).slice(0, 200) : row.note;
+  let actual: number | null = null;
+  if (a.actual_minutes != null && a.actual_minutes !== "") {
+    const n = Number(a.actual_minutes);
+    if (!Number.isInteger(n) || n < 1 || n > 60 * 24 * 30) return "error: actual_minutes must be 1-43200";
+    actual = n;
+  }
   await env.DB
-    .prepare("UPDATE plan_items SET status = ?, note = ?, updated_at = ? WHERE id = ?")
-    .bind(status, note, new Date().toISOString(), id)
+    .prepare("UPDATE plan_items SET status = ?, note = ?, actual_minutes = COALESCE(?, actual_minutes), updated_at = ? WHERE id = ?")
+    .bind(status, note, actual, new Date().toISOString(), id)
     .run();
+  const effortNote = actual != null ? ` (actual ${actual}m recorded)` : "";
   const hint =
     status === "done"
       ? " — /plan to see progress"
       : status === "postponed"
         ? " — say \"reorganise my remaining day\" to fit it back in"
         : "";
-  return `plan item ${id} (${row.title}) → ${status}${hint}`;
+  return `plan item ${id} (${row.title}) → ${status}${effortNote}${hint}`;
+}
+
+// ---------- Project intelligence store (v3 Phase 2) ----------
+
+async function addMilestone(env: Env, a: Record<string, unknown>): Promise<string> {
+  const projectId = String(a.project_id ?? "");
+  if (!/^orbit-project-\d{4,}$/.test(projectId)) return "error: project_id must be an orbit-project-… id (use search_records)";
+  const title = String(a.title ?? "").trim().slice(0, 200);
+  if (!title) return "error: title is required";
+  const project = await env.DB.prepare("SELECT id FROM records WHERE id = ? AND kind = 'project'").bind(projectId).first<{ id: string }>();
+  if (!project) return `error: no project ${projectId}`;
+  let due: string | null = null;
+  if (a.due_date != null && a.due_date !== "") {
+    const d = String(a.due_date);
+    if (!isValidDate(d)) return "error: due_date must be YYYY-MM-DD";
+    due = d;
+  }
+  const id = await nextId(env.DB, "ms");
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("INSERT INTO milestones (id, project_id, title, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?)")
+    .bind(id, projectId, title, due, now, now)
+    .run();
+  return `milestone ${id} added to ${projectId}: ${title}${due ? ` (due ${due})` : ""}`;
+}
+
+async function updateMilestone(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.milestone_id ?? "");
+  if (!/^orbit-ms-\d{4,}$/.test(id)) return "error: milestone_id must be an orbit-ms-… id (use project_detail)";
+  const status = a.status;
+  if (status !== "active" && status !== "done") return "error: status must be active or done";
+  const row = await env.DB.prepare("SELECT id, title, status FROM milestones WHERE id = ?").bind(id).first<{ id: string; title: string; status: string }>();
+  if (!row) return `error: no milestone ${id}`;
+  await env.DB.prepare("UPDATE milestones SET status = ?, updated_at = ? WHERE id = ?").bind(status, new Date().toISOString(), id).run();
+  return `milestone ${id} (${row.title}): ${row.status} → ${status}`;
+}
+
+/** Membership: commitments linked by records.project OR records.depends_on. */
+async function projectMembership(env: Env, projectId: string): Promise<RecordRow[]> {
+  const rows = await env.DB
+    .prepare(
+      `SELECT id, kind, body, due_date, status, importance, effort_minutes, postpone_cost, depends_on,
+              priority_score, updated_at, project, blocker
+       FROM records WHERE kind = 'commitment' AND status IN ('active','done')
+         AND (project = ? OR depends_on = ?)`,
+    )
+    .bind(projectId, projectId)
+    .all<RecordRow>();
+  return rows.results ?? [];
+}
+
+async function projectDetail(env: Env, projectId: string): Promise<string> {
+  if (!projectId) return "error: project_id is required";
+  const project = await env.DB.prepare("SELECT * FROM records WHERE id = ? AND kind = 'project'").bind(projectId).first<RecordRow>();
+  if (!project) return `error: no project ${projectId} (use search_records)`;
+
+  const [msRows, tasks] = await Promise.all([
+    env.DB.prepare("SELECT id, title, due_date, status FROM milestones WHERE project_id = ? ORDER BY status ASC, created_at ASC").bind(projectId).all<Milestone>(),
+    projectMembership(env, projectId),
+  ]);
+  const milestones = msRows.results ?? [];
+  const day = todayIST();
+  const stalledDays = Math.max(0, Math.floor((Date.now() - Date.parse(project.updated_at)) / 86_400_000));
+  const open = tasks.filter((t) => t.status === "active");
+  const overdue = open.filter((t) => t.due_date && t.due_date < day);
+
+  const pTasks: ProjectTask[] = tasks.map((t) => ({ id: t.id, title: t.body, status: t.status, due_date: t.due_date, score: t.priority_score }));
+  const progress = projectProgress(milestones, pTasks);
+  const health = projectHealth({
+    blocker: project.blocker ?? null,
+    taskBlockers: open.filter((t) => t.blocker).length,
+    overdueCount: overdue.length,
+    openTasks: open.length,
+    activeMilestones: milestones.filter((m) => m.status === "active").length,
+    trackedItems: progress.itemsTotal,
+    stalledDays,
+  });
+  const action = nextAction(pTasks);
+
+  return composeProjectDetail({
+    id: project.id,
+    title: project.body,
+    health,
+    progress,
+    milestones,
+    next: action,
+    openTasks: pTasks.filter((t) => t.status === "active"),
+  });
+}
+
+async function setRecordStatus(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.record_id ?? "");
+  if (!/^orbit-\w+-\d{4,}$/.test(id)) return "error: record_id must be an orbit-… id (use search_records)";
+  const status = a.status;
+  if (status !== "active" && status !== "done" && status !== "archived") return "error: status must be active, done or archived";
+  const row = await env.DB.prepare("SELECT id, body, status FROM records WHERE id = ?").bind(id).first<{ id: string; body: string; status: string }>();
+  if (!row) return `error: no record ${id}`;
+  await env.DB.prepare("UPDATE records SET status = ?, updated_at = ? WHERE id = ?").bind(status, new Date().toISOString(), id).run();
+  return `${id}: ${row.status} → ${status}`;
+}
+
+// ---------- Mission mode (v3 Phase 3) ----------
+
+/** Build (if needed) and compose today's mission view + inline markup. */
+async function missionViewFor(env: Env): Promise<{ text: string; markup: unknown }> {
+  const day = todayIST();
+  let plan = await loadActivePlan(env.DB, day);
+  if (!plan) {
+    // Deterministic auto-build: the mission is the execution view of a plan.
+    await planDay(env, { date: day }, "mission");
+    plan = await loadActivePlan(env.DB, day);
+  }
+  const items = plan ? await loadPlanItems(env.DB, plan.id) : [];
+  const modes = await loadModes(env.DB);
+  const mode = activeMode(modes, day);
+
+  const tasks: MissionTask[] = items
+    .filter((x) => x.kind === "task")
+    .map((x) => ({
+      item_id: x.id,
+      record_id: x.record_id,
+      title: x.title,
+      start: x.start_time,
+      end: x.end_time,
+      effort_minutes: x.effort_minutes,
+      score: x.priority,
+      band: x.band,
+      status: x.status,
+    }));
+
+  // Whole-day block: every pending task unscheduled, all carrying the
+  // planner's "day blocked: …" note (set by planDay on exceptions).
+  const pendingItems = items.filter((x) => x.kind === "task" && x.status === "pending");
+  const blockedPrefix = "day blocked: ";
+  const blockedReason =
+    pendingItems.length > 0 && pendingItems.every((x) => !x.start_time && x.note?.startsWith(blockedPrefix))
+      ? (pendingItems[0].note ?? "").slice(blockedPrefix.length)
+      : null;
+
+  let fallbackFocus: { record_id: string; title: string; score: number; band: string }[] = [];
+  if (!plan) {
+    const fd = await loadFocusData(env, day);
+    fallbackFocus = fd.focus.slice(0, 5).map((f) => ({ record_id: f.record.id, title: f.record.body, score: f.result.score, band: f.result.band }));
+  }
+
+  const mission = buildMission({
+    date: day,
+    mode: mode ? `${mode.name}${mode.ends_on ? ` (until ${mode.ends_on})` : ""}` : null,
+    hasPlan: !!plan,
+    planReason: plan?.reason ?? null,
+    blockedReason,
+    tasks,
+    fallbackFocus,
+  });
+  return { text: composeMission(mission), markup: missionMarkup(mission) };
+}
+
+// ---------- Project summaries for /projects (v3 Phase 2) ----------
+
+async function projectSummaries(env: Env, day: string): Promise<string> {
+  const rows = await env.DB
+    .prepare("SELECT id, body, updated_at, blocker FROM records WHERE kind = 'project' AND status = 'active' ORDER BY updated_at DESC LIMIT 20")
+    .all<{ id: string; body: string; updated_at: string; blocker: string | null }>();
+  const projects = rows.results ?? [];
+  if (!projects.length) return composeProjectSummaries(day, []);
+
+  const summaries: ProjectSummary[] = [];
+  for (const p of projects) {
+    const [msRows, tasks] = await Promise.all([
+      env.DB.prepare("SELECT id, title, due_date, status FROM milestones WHERE project_id = ?").bind(p.id).all<Milestone>(),
+      projectMembership(env, p.id),
+    ]);
+    const milestones = msRows.results ?? [];
+    const open = tasks.filter((t) => t.status === "active");
+    const stalledDays = Math.max(0, Math.floor((Date.now() - Date.parse(p.updated_at)) / 86_400_000));
+    const pTasks: ProjectTask[] = tasks.map((t) => ({ id: t.id, title: t.body, status: t.status, due_date: t.due_date, score: t.priority_score }));
+    const progress = projectProgress(milestones, pTasks);
+    const health = projectHealth({
+      blocker: p.blocker,
+      taskBlockers: open.filter((t) => t.blocker).length,
+      overdueCount: open.filter((t) => t.due_date && t.due_date < day).length,
+      openTasks: open.length,
+      activeMilestones: milestones.filter((m) => m.status === "active").length,
+      trackedItems: progress.itemsTotal,
+      stalledDays,
+    });
+    const action = nextAction(pTasks);
+    summaries.push({ id: p.id, body: p.body, health, progress, nextAction: action?.title ?? null, stalledDays });
+  }
+  return composeProjectSummaries(day, summaries);
+}
+
+// ---------- Personal analytics (v3 Phase 5, /stats — all measured) ----------
+
+async function statsView(env: Env): Promise<string> {
+  const day = todayIST();
+  const weekAgo = addDays(day, -7);
+
+  const [planRows, bandRows, doneRows, post7, cap7, close7] = await Promise.all([
+    env.DB.prepare(
+      `SELECT pi.status, pi.effort_minutes, pi.actual_minutes FROM plan_items pi
+       JOIN plans p ON p.id = pi.plan_id WHERE p.status = 'active' AND p.date >= ?`,
+    )
+      .bind(weekAgo)
+      .all<PlanItemStat>(),
+    env.DB.prepare("SELECT priority_score FROM records WHERE status = 'active' AND kind IN ('commitment','project')").all<{ priority_score: number | null }>(),
+    env.DB.prepare("SELECT substr(updated_at, 1, 10) AS d FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?")
+      .bind(`${weekAgo}T00:00:00`)
+      .all<{ d: string }>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM plan_items pi JOIN plans p ON p.id = pi.plan_id WHERE pi.status = 'postponed' AND p.date >= ?")
+      .bind(weekAgo)
+      .first<{ n: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE created_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+  ]);
+
+  // Bands derived via the shared bandOfScore (same cutoffs as the engine).
+  return composeStats({
+    day,
+    plannedVsCompleted: plannedVsCompleted(planRows.results ?? []),
+    distribution: priorityDistribution((bandRows.results ?? []).map((r) => (r.priority_score == null ? null : bandOfScore(r.priority_score)))),
+    effort: effortAccuracy(planRows.results ?? []),
+    completionPattern: completionByWeekday((doneRows.results ?? []).map((r) => r.d)),
+    postponements7d: post7?.n ?? 0,
+    captures7d: cap7?.n ?? 0,
+    closed7d: close7?.n ?? 0,
+  });
+}
+
+// ---------- Intelligent follow-ups (v3 Phase 4 — deterministic, free) ----------
+
+async function runFollowups(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const day = todayIST();
+  if (!(await claimRun(env.DB, "followups", day, force))) return `skipped: followups already ran on ${day}`;
+
+  try {
+    const weekAgo = addDays(day, -7);
+    const now = new Date();
+    const nowMinutes = now.getUTCHours() * 60 + now.getUTCMinutes() + 330; // IST = UTC+330
+    const norm = nowMinutes % 1440;
+
+    const [overdueRows, dueRows, staleRows, postponedRows, sentRows, doneRows] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active'
+         AND due_date IS NOT NULL AND due_date < ? ORDER BY due_date LIMIT 20`,
+      )
+        .bind(day)
+        .all<{ id: string; body: string; due_date: string }>(),
+      env.DB.prepare(
+        `SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active'
+         AND due_date = ? ORDER BY priority_score DESC LIMIT 20`,
+      )
+        .bind(day)
+        .all<{ id: string; body: string; due_date: string }>(),
+      env.DB.prepare(
+        `SELECT id, body, CAST(julianday(?) - julianday(created_at) AS INTEGER) AS age
+         FROM records WHERE kind = 'commitment' AND status = 'active'
+         AND due_date IS NULL AND created_at < ? ORDER BY created_at LIMIT 20`,
+      )
+        .bind(day, `${addDays(day, -30)}T00:00:00`)
+        .all<{ id: string; body: string; age: number }>(),
+      env.DB.prepare(
+        `SELECT record_id, COUNT(*) AS n FROM plan_items
+         WHERE status = 'postponed' AND record_id IS NOT NULL GROUP BY record_id HAVING n >= 3`,
+      )
+        .all<{ record_id: string; n: number }>(),
+      env.DB.prepare("SELECT target_id, kind FROM followups WHERE day = ?").bind(day).all<{ target_id: string; kind: string }>(),
+      env.DB.prepare(
+        `SELECT DISTINCT record_id FROM plan_items pi JOIN plans p ON p.id = pi.plan_id
+         WHERE p.date = ? AND p.status = 'active' AND pi.status = 'done' AND record_id IS NOT NULL`,
+      )
+        .bind(day)
+        .all<{ record_id: string }>(),
+    ]);
+
+    const asTarget = (r: { id: string; body: string; due_date?: string | null; age?: number }): FollowupTarget => ({
+      id: r.id,
+      body: r.body,
+      due_date: r.due_date ?? null,
+      ageDays: r.age,
+    });
+    const postponeCounts = new Map((postponedRows.results ?? []).map((r) => [r.record_id, r.n]));
+    const driftTargets: FollowupTarget[] = (postponedRows.results ?? [])
+      .filter((r) => !overdueRows.results?.some((o) => o.id === r.record_id) && !dueRows.results?.some((d) => d.id === r.record_id))
+      .map((r) => ({ id: r.record_id, body: "", postponeCount: r.n }));
+    // Bodies for drift targets (they're plan records — fetch titles).
+    const driftWithBodies: FollowupTarget[] = [];
+    for (const d of driftTargets) {
+      const row = await env.DB.prepare("SELECT body FROM records WHERE id = ?").bind(d.id).first<{ body: string }>();
+      if (row) driftWithBodies.push({ ...d, body: row.body, postponeCount: postponeCounts.get(d.id) ?? 3 });
+    }
+
+    const sent = new Set((sentRows.results ?? []).map((r) => `${r.target_id}:${r.kind}:${day}`));
+    const items = selectFollowups({
+      day,
+      nowMinutes: norm,
+      quiet: { start: 21 * 60, end: 7 * 60 },
+      maxItems: 5,
+      sent,
+      overdue: (overdueRows.results ?? []).map(asTarget),
+      dueToday: (dueRows.results ?? []).map(asTarget),
+      doneToday: new Set((doneRows.results ?? []).map((r) => r.record_id)),
+      drift: driftWithBodies,
+      stale: (staleRows.results ?? []).map(asTarget),
+      postponeThreshold: 3,
+    });
+
+    if (!items.length) {
+      await finishRun(env.DB, "followups", day, "quiet");
+      return "quiet: nothing to follow up";
+    }
+
+    const nowIso = new Date().toISOString();
+    for (const item of items) {
+      await env.DB
+        .prepare("INSERT OR IGNORE INTO followups (target_id, kind, day, created_at) VALUES (?, ?, ?, ?)")
+        .bind(item.target_id, item.kind, day, nowIso)
+        .run();
+    }
+    await sendText(env, chatId, composeFollowupMessage(items, day));
+    await finishRun(env.DB, "followups", day, "sent");
+    return `sent ${items.length} follow-up(s) to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "followups", day);
+    throw e;
+  }
 }
 
 // M3: AI/tech discovery briefing. Sources: Hacker News top stories (free,
@@ -1979,15 +2475,21 @@ async function runWeekly(env: Env, force = false): Promise<string> {
 
   try {
     const weekAgo = addDays(today, -7);
-    const stats = await Promise.all([
+    const [added, done, overdue, reviewed, openDec, memCount, planRows] = await Promise.all([
       env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE created_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
       env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
       env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ?").bind(today).first<{ n: number }>(),
       env.DB.prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NOT NULL AND reviewed_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
       env.DB.prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL").first<{ n: number }>(),
       env.DB.prepare("SELECT COUNT(*) AS n FROM memory WHERE status = 'active'").first<{ n: number }>(),
+      env.DB.prepare(
+        `SELECT pi.status, pi.effort_minutes, pi.actual_minutes FROM plan_items pi
+         JOIN plans p ON p.id = pi.plan_id WHERE p.date >= ?`,
+      )
+        .bind(weekAgo)
+        .all<PlanItemStat>(),
     ]);
-    const [added, done, overdue, reviewed, openDec, memCount] = stats.map((s) => s?.n ?? 0);
+    const planStats = plannedVsCompleted(planRows.results ?? []);
 
     const overdueRows = await env.DB
       .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ? ORDER BY due_date ASC LIMIT 8")
@@ -2000,6 +2502,8 @@ async function runWeekly(env: Env, force = false): Promise<string> {
     const weekStats =
       `Week ${weekAgo} → ${today}\n` +
       `records added: ${added} · commitments closed: ${done} · overdue open: ${overdue}\n` +
+      `plan items: ${planStats.planned} planned · ${planStats.done} done · ${planStats.postponed} postponed` +
+      `${planStats.completionRate != null ? ` · ${planStats.completionRate}% completion` : ""}\n` +
       `decisions reviewed: ${reviewed} · decisions open: ${openDec} · memory items: ${memCount}`;
 
     const messages = [
@@ -2008,8 +2512,8 @@ async function runWeekly(env: Env, force = false): Promise<string> {
         role: "user",
         content:
           `Write a short weekly review (max 8 lines, plain text). Cover: what got done, what slipped and why it might ` +
-          `have, and one concrete focus for next week. Do NOT invent events — use only the stats and overdue list ` +
-          `below. If the week was quiet, say so plainly.\n\n${weekStats}\n\nOverdue open:\n${overdueLines || "(none)"}`,
+          `have, and one concrete focus for next week. This is your INTERPRETATION — do NOT invent events or numbers; ` +
+          `use only the measured stats and overdue list below. If the week was quiet, say so plainly.\n\n${weekStats}\n\nOverdue open:\n${overdueLines || "(none)"}`,
       },
     ];
     const resp = await callLLM(env, messages);
@@ -2018,7 +2522,7 @@ async function runWeekly(env: Env, force = false): Promise<string> {
       await releaseRun(env.DB, "weekly", today);
       return "failed: empty LLM response";
     }
-    await sendText(env, chatId, `ORBIT weekly review\n\n${weekStats}\n\n${text}`);
+    await sendText(env, chatId, `ORBIT weekly review\n\nMEASURED\n${weekStats}\n\nINTERPRETATION (model)\n${text}`);
     await finishRun(env.DB, "weekly", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
@@ -2063,12 +2567,19 @@ export default {
       }
     }
 
-    // Manual proactive/weekly triggers for testing: /internal/proactive|weekly?key=…[&force=1]
-    if (request.method === "GET" && (url.pathname === "/internal/proactive" || url.pathname === "/internal/weekly")) {
+    // Manual proactive/weekly/followups triggers: /internal/proactive|weekly|followups?key=…[&force=1]
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/internal/proactive" || url.pathname === "/internal/weekly" || url.pathname === "/internal/followups")
+    ) {
       if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
         return new Response("forbidden", { status: 403 });
       }
-      const job = url.pathname.endsWith("proactive") ? runProactive : runWeekly;
+      const job = url.pathname.endsWith("proactive")
+        ? runProactive
+        : url.pathname.endsWith("followups")
+          ? runFollowups
+          : runWeekly;
       try {
         const result = await job(env, url.searchParams.get("force") === "1");
         return new Response(`${url.pathname.slice(10)} done: ${result}`);
@@ -2093,7 +2604,11 @@ export default {
                 ? await reviewOverview(env)
                 : cmd === "plan"
                   ? await planViewFor(env, url.searchParams.get("date") ?? todayIST())
-                  : await missionControlView(env, cmd);
+                  : cmd === "mission"
+                    ? (await missionViewFor(env)).text
+                    : cmd === "stats"
+                      ? await statsView(env)
+                      : await missionControlView(env, cmd);
         return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8" } });
       } catch (e) {
         return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
@@ -2155,7 +2670,7 @@ export default {
         }
       }
 
-      // Inline button taps (refresh buttons on /status and /today).
+      // Inline button taps: refresh buttons + mission action buttons.
       const cb = update.callback_query;
       if (cb) {
         const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
@@ -2174,6 +2689,48 @@ export default {
               }
             })().catch((e) => console.error("callback", e)),
           );
+        } else if (allowed.includes(String(cb.from.id)) && cb.data?.startsWith("m:")) {
+          // Mission buttons: m:done:<item> | m:post:<item> | m:refresh
+          ctx.waitUntil(
+            (async () => {
+              const chatId = cb.message?.chat.id ?? 0;
+              if (!chatId) {
+                await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+                return;
+              }
+              const [, action, rawId] = cb.data!.split(":");
+              const itemId = Number(rawId);
+              let error = "";
+              if ((action === "done" || action === "post") && Number.isInteger(itemId) && itemId > 0) {
+                const status = action === "done" ? "done" : "postponed";
+                const res = await updatePlanItem(env, {
+                  item_id: itemId,
+                  status,
+                  note: action === "post" ? "postponed via /mission" : undefined,
+                });
+                if (res.startsWith("error")) {
+                  error = res;
+                } else if (action === "post") {
+                  // Re-place remaining work: append-only revision, never silent.
+                  await planDay(env, { date: todayIST(), revise: true, reason: "postponed via /mission" }, "mission");
+                } else {
+                  // Done on the objective also closes the underlying commitment.
+                  const item = await env.DB
+                    .prepare("SELECT record_id FROM plan_items WHERE id = ?")
+                    .bind(itemId)
+                    .first<{ record_id: string | null }>();
+                  if (item?.record_id) await setRecordStatus(env, { record_id: item.record_id, status: "done" });
+                }
+              }
+              if (error) {
+                await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: error, show_alert: true });
+                return;
+              }
+              await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+              const { text, markup } = await missionViewFor(env);
+              await sendText(env, chatId, text, markup);
+            })().catch((e) => console.error("mission callback", e)),
+          );
         } else {
           // Always acknowledge, even for ignored taps, or the spinner sticks.
           ctx.waitUntil(tg(env, "answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {}));
@@ -2186,10 +2743,11 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    // Four crons, quota-aware: briefing 02:30 UTC (08:00 IST), discovery
-    // 14:30 UTC (20:00 IST) — LLM jobs spaced 12h apart. Proactive 00:30 UTC
-    // (06:00 IST) is deterministic (free). Weekly review Sunday 14:00 UTC
-    // (20:00 IST) costs 1 LLM call/week. All idempotent via cron_runs.
+    // Four crons (free-plan trigger cap), quota-aware: briefing 02:30 UTC
+    // (08:00 IST) + follow-up digest (deterministic, separate ledger);
+    // discovery 14:30 UTC (20:00 IST) — LLM jobs spaced 12h apart. Proactive
+    // 00:30 UTC (06:00 IST) is deterministic (free). Weekly review Sunday
+    // 14:00 UTC (20:00 IST) costs 1 LLM call/week. All idempotent via cron_runs.
     const cron = controller.cron;
     if (cron === "30 14 * * *") {
       ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));
@@ -2198,7 +2756,11 @@ export default {
     } else if (cron === "0 14 * * 7") {
       ctx.waitUntil(runWeekly(env).then((r) => console.log("weekly:", r)));
     } else {
+      // Morning briefing (08:00 IST) + follow-up digest. Separate ledgers, so
+      // each is independently idempotent; both are deterministic/free except
+      // the briefing's single model call.
       ctx.waitUntil(runBriefing(env).then((r) => console.log("briefing:", r)));
+      ctx.waitUntil(runFollowups(env).then((r) => console.log("followups:", r)));
     }
   },
 } satisfies ExportedHandler<Env>;

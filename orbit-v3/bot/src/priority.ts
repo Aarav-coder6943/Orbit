@@ -144,10 +144,14 @@ export function scoreRecord(inp: PriorityInput, today: string): PriorityResult {
   }
 
   const score = Math.round(factors.reduce((sum, f) => sum + f.score, 0));
-  const band: PriorityResult["band"] =
-    score >= 75 ? "critical" : score >= 55 ? "high" : score >= 35 ? "medium" : score >= 15 ? "low" : "someday";
+  const band = bandOfScore(score);
 
   return { score, band, factors, unknowns };
+}
+
+/** Single source of truth for score → band (used by scoring and /stats). */
+export function bandOfScore(score: number): PriorityResult["band"] {
+  return score >= 75 ? "critical" : score >= 55 ? "high" : score >= 35 ? "medium" : score >= 15 ? "low" : "someday";
 }
 
 /** Explain a score as compact lines (for /focus and briefings). */

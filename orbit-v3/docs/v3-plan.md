@@ -58,10 +58,10 @@ mission built on planner, follow-ups after mission semantics exist.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Adaptive day planner: free-block computation, deterministic allocation, versioned persistence, NL interaction, `/plan` | ✅ shipped 2026-12-05 |
-| 2 | Project intelligence: milestones, subtasks, next actions, honest progress, health/blockers | ⬜ |
-| 3 | Mission mode: `/mission`, primary objective, inline buttons, execution UI | ⬜ |
-| 4 | Intelligent follow-ups: due/nudge/reschedule, postponement detection, quiet hours, idempotent | ⬜ |
-| 5 | Smart capture classification + personal analytics (measured vs estimated vs interpreted) | ⬜ |
+| 2 | Project intelligence: milestones, subtasks, next actions, honest progress, health/blockers | ✅ shipped 2026-12-06 |
+| 3 | Mission mode: `/mission`, primary objective, inline buttons, execution UI | ✅ shipped 2026-12-06 |
+| 4 | Intelligent follow-ups: due/nudge/reschedule, postponement detection, quiet hours, idempotent | ✅ shipped 2026-12-06 |
+| 5 | Smart capture classification + personal analytics (measured vs estimated vs interpreted) | ✅ shipped 2026-12-06 |
 
 ## 3. Phase 1 — Adaptive Day Planner architecture
 
@@ -117,3 +117,61 @@ mission built on planner, follow-ups after mission semantics exist.
   (default is *disclosed as an assumption* in the output, never silent).
 - Single-user auth unchanged; IST everywhere; all inputs validated
   (`isValidDate`/`isValidTime`).
+
+## 4. Phases 2–5 — what shipped
+
+### Phase 2 — Project intelligence (migration `0006_project_intel.sql`)
+
+- `milestones` table + `records.milestone_id/parent_id/blocker` columns.
+- Membership: a project's tracked items = commitments linked by `records.project`
+  **or** `records.depends_on`.
+- `projectProgress` returns **null** when nothing is tracked ("no tracked
+  progress") — never a fabricated percentage; otherwise `done/total` over
+  milestones + linked tasks.
+- `projectHealth` priority rules: blocked → overdue → no-next-action → stalled
+  (no update in 7d) → on-track. `nextAction` = highest-scoring open task.
+- Tools: `add_milestone`, `update_milestone`, `project_detail`,
+  `set_record_status` (closes records — v2 had no way to).
+- `/projects` upgraded to health + honest progress + next action.
+
+### Phase 3 — Mission mode (pure `src/mission.ts`)
+
+- `buildMission` picks the primary objective = earliest-scheduled pending plan
+  item (allocation already prioritised it); falls back to `rankFocus` top-5
+  when no plan exists; auto-builds a plan on first `/mission`.
+- Whole-day blocks surface as `DAY BLOCKED — <reason>` instead of "you're clear".
+- Inline buttons: `m:done:<item>` (closes plan item **and** its commitment),
+  `m:post:<item>` (postpones + appends a plan revision with reason),
+  `m:refresh`. Progress = done/live items from the plan only.
+
+### Phase 4 — Intelligent follow-ups (migration `0007_followups.sql`, pure `src/followups.ts`)
+
+- `followups` ledger, `UNIQUE(target_id, kind, day)` → ≤1 nudge per target/day,
+  one digest message/day, max 5 items, quiet hours 21:00–07:00 (wrapping).
+- Selection priority: overdue → due today → drift (≥3 postponements) → stale
+  (30d+ with no due date); items closed today are skipped.
+- Fully deterministic — zero model calls. Runs with the 08:00 IST briefing
+  (free-plan cap of 5 cron triggers/account), idempotent via `cron_runs`,
+  manual `/internal/followups[&force=1]`.
+- Replies: "done" / "not relevant" close the target via `set_record_status`.
+
+### Phase 5 — Smart capture + analytics (migration `0008_capture_analytics.sql`, pure `src/analytics.ts`)
+
+- `records.category` + `records.basis` (explicit|inferred);
+  `plan_items.actual_minutes` for effort tracking.
+- `validateCapture` **hard-blocks** `due_date`/`effort_minutes` when
+  `basis=inferred` — inferred data can never become a deadline.
+- `/stats` (deterministic, no model): planned vs completed, priority
+  distribution (engine's own bands via shared `bandOfScore`), effort accuracy
+  (only over estimate+actual pairs), completions by weekday, 7-day counters.
+  Every figure measured; percent = null when nothing tracked.
+- Weekly review now labels output `MEASURED` vs `INTERPRETATION (model)` so
+  model prose is never mistaken for measurement.
+
+### LLM budget
+
+Everything above is deterministic and tested through key-protected
+`/internal/*` endpoints. Model calls are limited to: chat tool-loop, briefings
+(1/day), discovery (1/day), weekly review (1/week), and the NL closure tests
+(Plan my day / project / milestone / capture / outcome replies — run once at
+ship time).
