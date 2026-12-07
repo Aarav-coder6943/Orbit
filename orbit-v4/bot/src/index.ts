@@ -91,6 +91,19 @@ import {
   type TaskStatus,
   type EstopState,
 } from "./device";
+import {
+  runMonitorCheck,
+  parseWatchCommand,
+  formatWatchAlert,
+  formatWatchList,
+  validateUrl,
+  DEFAULT_COOLDOWN_M,
+  type MonitorConfig,
+  type MonitorType,
+  type CheckDeps,
+  type CheckOutcome,
+  type WatchListRow,
+} from "./watchtower";
 
 export interface Env {
   DB: D1Database;
@@ -237,6 +250,15 @@ Desktop device tasks (your laptop, via the task ledger):
   Only the ledger reports COMPLETED — you never claim a task succeeded.
 - If a task fails, relay the ledger's error honestly. Do not retry
   SENSITIVE tasks after a denial.
+
+Watchtower (external monitoring):
+- To watch a webpage, GitHub repo or product price, give the user the
+  exact command: /watch url <page-url> · /watch gh <owner/repo> ·
+  /watch price <url> [max-price]. Explain that the first check records a
+  baseline silently and alerts arrive on their own after that.
+- /watch list is the source of truth for what monitors exist — never
+  claim a monitor was created without telling the user to verify there.
+- Do not poll for watchtower results; alerts are sent automatically.
 
 Voice messages (transcripts):
 - Voice notes arrive as a transcript wrapped in a [voice message …] marker.
@@ -1540,6 +1562,147 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  // ---------- Watchtower commands (ORBIT 4.0 Phase 4) — deterministic ----------
+
+  if (trimmed === "/watch" || trimmed.startsWith("/watch ")) {
+    const cmd = parseWatchCommand(trimmed);
+    if (cmd.cmd === "help") {
+      await sendText(
+        env,
+        chatId,
+        "Watchtower — monitor external sources, get one alert per real change:\n" +
+          "  /watch url <page-url> [every_m] — page content changed\n" +
+          "  /watch gh <owner/repo> [release|commit] — new release/commit\n" +
+          "  /watch price <url> [max-price] — structured price changed (or dropped below max)\n" +
+          "Manage:\n" +
+          "  /watch list · /watch test <id> · /watch pause|resume <id> · /watch del <id>\n" +
+          "  /watch set <id> cooldown=<m> every=<m>   (cooldown default 60m, every min 15m)\n" +
+          "First check records a baseline silently; alerts start on the first real change.",
+      );
+      return;
+    }
+    if (cmd.cmd === "list") {
+      const rows = await env.DB
+        .prepare(
+          "SELECT id, type, target, status, interval_m, last_check_at, last_alert_at, fail_streak FROM monitors ORDER BY created_at DESC LIMIT 30",
+        )
+        .all<WatchListRow>();
+      await sendText(env, chatId, formatWatchList(rows.results ?? [], Date.now()));
+      return;
+    }
+    if (cmd.cmd === "create") {
+      let target = cmd.target;
+      if (cmd.mtype !== "github") {
+        const v = validateUrl(target);
+        if (!v.ok) {
+          await sendText(env, chatId, `Refused: ${v.error}\nMonitors only accept public http/https URLs (SSRF guard).`);
+          return;
+        }
+        target = v.url.toString();
+      }
+      const id = await nextId(env.DB, "mon");
+      const config: MonitorConfig = {};
+      if (cmd.opts.mode) config.mode = cmd.opts.mode;
+      if (cmd.opts.threshold !== undefined) config.threshold = cmd.opts.threshold;
+      const every = cmd.opts.every ?? 60;
+      const nowIso = new Date().toISOString();
+      await env.DB
+        .prepare(
+          "INSERT INTO monitors (id, chat_id, type, target, config_json, status, interval_m, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+        )
+        .bind(id, chatId, cmd.mtype, target, JSON.stringify(config), every, nowIso, nowIso)
+        .run();
+      await audit(env, `telegram:${userId}`, "watch_created", undefined, id, `${cmd.mtype} ${target}`);
+      await sendText(
+        env,
+        chatId,
+        `Created ${id} — ${cmd.mtype} monitor, every ${every}m.\n` +
+          `Target: ${target}\n` +
+          `The first check records a baseline silently; you'll get exactly one alert per real change ` +
+          `(cooldown ${DEFAULT_COOLDOWN_M}m). Test it now: /watch test ${id}`,
+      );
+      return;
+    }
+    if (cmd.cmd === "test") {
+      const m = await env.DB.prepare("SELECT * FROM monitors WHERE id = ?").bind(cmd.id).first<MonitorRow>();
+      if (!m) {
+        await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
+        return;
+      }
+      const res = await runOneMonitorCheck(env, m, Date.now(), WATCH_DEPS);
+      await sendText(env, chatId, `test ${m.id}: ${res.report}`);
+      return;
+    }
+    if (cmd.cmd === "pause" || cmd.cmd === "resume") {
+      const toStatus = cmd.cmd === "pause" ? "paused" : "active";
+      const res = await env.DB
+        .prepare(
+          cmd.cmd === "pause"
+            ? "UPDATE monitors SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'active'"
+            : "UPDATE monitors SET status = 'active', last_check_at = NULL, updated_at = ? WHERE id = ? AND status = 'paused'",
+        )
+        .bind(new Date().toISOString(), cmd.id)
+        .run();
+      if (res.meta.changes > 0) {
+        await audit(env, `telegram:${userId}`, `watch_${cmd.cmd}`, undefined, cmd.id);
+        await sendText(
+          env,
+          chatId,
+          cmd.cmd === "pause" ? `Paused ${cmd.id} — no more checks until /watch resume.` : `Resumed ${cmd.id} — it will check on the next sweep.`,
+        );
+      } else {
+        await sendText(env, chatId, `${cmd.id} is already ${toStatus} — see /watch list.`);
+      }
+      return;
+    }
+    if (cmd.cmd === "del") {
+      const res = await env.DB.prepare("DELETE FROM monitors WHERE id = ?").bind(cmd.id).run();
+      if (res.meta.changes > 0) {
+        await env.DB.prepare("DELETE FROM watch_runs WHERE monitor_id = ?").bind(cmd.id).run();
+        await audit(env, `telegram:${userId}`, "watch_deleted", undefined, cmd.id);
+        await sendText(env, chatId, `Deleted ${cmd.id} (and its check history).`);
+      } else {
+        await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
+      }
+      return;
+    }
+    if (cmd.cmd === "set") {
+      const m = await env.DB.prepare("SELECT id, config_json, interval_m FROM monitors WHERE id = ?").bind(cmd.id).first<{
+        id: string;
+        config_json: string;
+        interval_m: number;
+      }>();
+      if (!m) {
+        await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
+        return;
+      }
+      let config: MonitorConfig = {};
+      try {
+        config = JSON.parse(m.config_json || "{}") as MonitorConfig;
+      } catch { /* start fresh */ }
+      const changes: string[] = [];
+      if (cmd.cooldown_m !== undefined) {
+        config.cooldown_m = cmd.cooldown_m;
+        changes.push(`cooldown=${cmd.cooldown_m}m`);
+      }
+      let interval = m.interval_m;
+      if (cmd.every !== undefined) {
+        interval = cmd.every;
+        changes.push(`every=${cmd.every}m`);
+      }
+      await env.DB
+        .prepare("UPDATE monitors SET config_json = ?, interval_m = ?, updated_at = ? WHERE id = ?")
+        .bind(JSON.stringify(config), interval, new Date().toISOString(), cmd.id)
+        .run();
+      await audit(env, `telegram:${userId}`, "watch_set", undefined, cmd.id, changes.join(" "));
+      await sendText(env, chatId, `Updated ${cmd.id}: ${changes.join(", ")}.`);
+      return;
+    }
+    // cmd.cmd === "error"
+    await sendText(env, chatId, cmd.error);
+    return;
+  }
+
   await pushMessage(env.DB, chatId, "user", trimmed);
   const history = await loadHistory(env.DB, chatId);
 
@@ -2166,6 +2329,180 @@ async function decideApproval(
     .run();
   await audit(env, actor, "denied", taskId, undefined, `${task.action} ${task.params_json.slice(0, 200)}`);
   return { ok: true, message: `Denied ${taskId} (${task.action}) — task cancelled.` };
+}
+
+// ---------- Watchtower engine (ORBIT 4.0 Phase 4) ----------
+
+interface MonitorRow {
+  id: string;
+  chat_id: number;
+  type: MonitorType;
+  target: string;
+  config_json: string;
+  status: string;
+  interval_m: number;
+  last_hash: string | null;
+  last_state_json: string | null;
+  last_alert_at: string | null;
+  last_check_at: string | null;
+  fail_streak: number;
+}
+
+/** DNS-over-HTTPS (Cloudflare) — every A/AAAA answer must be public (T5). */
+async function dohResolve(host: string): Promise<string[]> {
+  const query = async (type: "A" | "AAAA"): Promise<string[]> => {
+    const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`, {
+      headers: { accept: "application/dns-json" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) throw new Error(`DoH HTTP ${res.status}`);
+    const body = (await res.json()) as { Answer?: Array<{ type: number; data: string }> };
+    return (body.Answer ?? [])
+      .filter((a) => (type === "A" ? a.type === 1 : a.type === 28))
+      .map((a) => a.data);
+  };
+  const [a, aaaa] = await Promise.all([query("A"), query("AAAA")]);
+  return [...a, ...aaaa];
+}
+
+// NOTE: must wrap fetch — passing the bare `fetch` reference breaks its
+// `this` binding in the Workers runtime ("Illegal invocation").
+const WATCH_DEPS: CheckDeps = {
+  fetchFn: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init),
+  dohResolve,
+};
+
+function buildWatchReport(outcome: CheckOutcome, announced: boolean, config: MonitorConfig): string {
+  switch (outcome.kind) {
+    case "baseline":
+      return `BASELINE recorded (${outcome.detail}) — silent; alerts start on the first real change.`;
+    case "unchanged":
+      return `OK — no change (${outcome.detail}).`;
+    case "changed":
+      return announced
+        ? `CHANGED — ${outcome.detail} · alert sent.`
+        : `CHANGED — ${outcome.detail} · alert suppressed by cooldown (${config.cooldown_m ?? DEFAULT_COOLDOWN_M}m).`;
+    case "error":
+      return announced
+        ? `ERROR — ${outcome.detail} · failure alert sent.`
+        : `ERROR — ${outcome.detail} · silent (failure alerts start at the 2nd consecutive one).`;
+  }
+}
+
+/**
+ * Run ONE monitor check end-to-end: decide (pure), persist state per the
+ * dedup/cooldown rules, record the run, send the alert if announced.
+ * Used by both the cron sweep and `/watch test`.
+ */
+async function runOneMonitorCheck(
+  env: Env,
+  m: MonitorRow,
+  now: number,
+  deps: CheckDeps,
+): Promise<{ outcome: CheckOutcome; announced: boolean; report: string }> {
+  let config: MonitorConfig = {};
+  try {
+    config = JSON.parse(m.config_json || "{}") as MonitorConfig;
+  } catch { /* treat as {} */ }
+  const outcome = await runMonitorCheck(
+    {
+      type: m.type,
+      target: m.target,
+      config,
+      last_hash: m.last_hash,
+      last_alert_at: m.last_alert_at,
+      now,
+      fail_streak: m.fail_streak,
+    },
+    deps,
+  );
+  const iso = new Date(now).toISOString();
+  let announced = false;
+
+  if (outcome.kind === "baseline") {
+    await env.DB
+      .prepare("UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
+      .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, m.id)
+      .run();
+  } else if (outcome.kind === "unchanged") {
+    await env.DB
+      .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
+      .bind(iso, iso, m.id)
+      .run();
+  } else if (outcome.kind === "changed") {
+    if (outcome.announce) {
+      await env.DB
+        .prepare(
+          "UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, last_alert_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, iso, m.id)
+        .run();
+      announced = true;
+      await sendText(env, m.chat_id, formatWatchAlert(m, "changed", outcome.detail));
+    } else {
+      // Keep the OLD hash: the change must still be detectable after the
+      // cooldown expires (otherwise a suppressed change is lost forever).
+      await env.DB
+        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
+        .bind(iso, iso, m.id)
+        .run();
+    }
+  } else {
+    const streak = m.fail_streak + 1;
+    if (outcome.announce) {
+      await env.DB
+        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = ?, last_alert_at = ?, updated_at = ? WHERE id = ?")
+        .bind(iso, streak, iso, iso, m.id)
+        .run();
+      announced = true;
+      await sendText(env, m.chat_id, formatWatchAlert(m, "error", outcome.detail, streak));
+    } else {
+      await env.DB
+        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = ?, updated_at = ? WHERE id = ?")
+        .bind(iso, streak, iso, m.id)
+        .run();
+    }
+  }
+
+  await env.DB
+    .prepare("INSERT INTO watch_runs (monitor_id, checked_at, outcome, announced, detail) VALUES (?, ?, ?, ?, ?)")
+    .bind(m.id, iso, outcome.kind, announced ? 1 : 0, outcome.detail)
+    .run();
+
+  return { outcome, announced, report: buildWatchReport(outcome, announced, config) };
+}
+
+/** Cron sweep: check every due active monitor (interval-aware, bounded). */
+async function handleWatchSweep(env: Env): Promise<string> {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  await env.DB
+    .prepare("INSERT INTO meta (key, value) VALUES ('watchtower_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .bind(nowIso)
+    .run();
+  const rows = await env.DB
+    .prepare(
+      "SELECT id, chat_id, type, target, config_json, status, interval_m, last_hash, last_state_json, last_alert_at, last_check_at, fail_streak FROM monitors WHERE status = 'active' ORDER BY COALESCE(last_check_at, '') ASC LIMIT 50",
+    )
+    .all<MonitorRow>();
+  const due = (rows.results ?? [])
+    .filter((m) => !m.last_check_at || now - Date.parse(m.last_check_at) >= m.interval_m * 60_000)
+    .slice(0, 10); // bounded per sweep — the next tick catches the rest
+  let checked = 0;
+  let alerted = 0;
+  let errors = 0;
+  for (const m of due) {
+    try {
+      const res = await runOneMonitorCheck(env, m, now, WATCH_DEPS);
+      checked++;
+      if (res.announced) alerted++;
+      if (res.outcome.kind === "error") errors++;
+    } catch (e) {
+      errors++;
+      console.log(`watch ${m.id} crashed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return `sweep: ${checked} checked, ${alerted} alerted, ${errors} error(s) of ${rows.results?.length ?? 0} active`;
 }
 
 // ---------- Daily briefing (cron) ----------
@@ -3468,6 +3805,32 @@ export default {
       return json(res, res.ok ? 200 : 400);
     }
 
+    // Health snapshot for external guards / debugging (key-protected):
+    //   GET /internal/status?key=<BRIEFING_KEY>
+    if (request.method === "GET" && url.pathname === "/internal/status") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) return new Response("forbidden", { status: 403 });
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      try {
+        const lastRun = await env.DB.prepare("SELECT value FROM meta WHERE key = 'watchtower_last_run'").first<{ value: string }>();
+        const estop = await getEstop(env);
+        const monitors = await env.DB.prepare("SELECT COUNT(*) AS n FROM monitors WHERE status = 'active'").first<{ n: number }>();
+        const tasks = await env.DB.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('QUEUED','RUNNING','WAITING_FOR_DEVICE','WAITING_FOR_APPROVAL')").first<{ n: number }>();
+        const lastVoice = await env.DB.prepare("SELECT created_at FROM voice_notes ORDER BY created_at DESC LIMIT 1").first<{ created_at: string }>();
+        return json({
+          ok: true,
+          time: new Date().toISOString(),
+          watchtower_last_run: lastRun?.value ?? null,
+          monitors_active: monitors?.n ?? 0,
+          tasks_open: tasks?.n ?? 0,
+          last_voice_note: lastVoice?.created_at ?? null,
+          estop: estop.active,
+        });
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
+      }
+    }
+
     // ---------- Device agent API (ORBIT 4.0 Phase 2) ----------
     // Auth model: pairing exchanges a short code for a 256-bit bearer token
     // (shown once, stored only as sha256). Poll/complete require the bearer.
@@ -3735,7 +4098,11 @@ export default {
     // 00:30 UTC (06:00 IST) is deterministic (free). Weekly review Sunday
     // 14:00 UTC (20:00 IST) costs 1 LLM call/week. All idempotent via cron_runs.
     const cron = controller.cron;
-    if (cron === "30 14 * * *") {
+    if (cron === "*/15 * * * *") {
+      // Watchtower sweep (5th cron slot, freed when legacy cronwatch was
+      // removed): interval-aware monitor checks + dedup'd Telegram alerts.
+      ctx.waitUntil(handleWatchSweep(env).then((r) => console.log("watchtower:", r)));
+    } else if (cron === "30 14 * * *") {
       ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));
     } else if (cron === "30 0 * * *") {
       ctx.waitUntil(runProactive(env).then((r) => console.log("proactive:", r)));
