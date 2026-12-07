@@ -9,8 +9,9 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 3.0 complete — evolved from tracking to execution.
-See `docs/v3-plan.md` for the v3 roadmap and `docs/plan.md` for v2 details.
+ORBIT 4.0 in progress — evolving from tracking to autonomy.
+See `docs/assessment.md` for the architecture audit and roadmap,
+`docs/voice.md` for Phase 1 details, `docs/v3-plan.md` for the v3 roadmap.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -21,9 +22,16 @@ See `docs/v3-plan.md` for the v3 roadmap and `docs/plan.md` for v2 details.
 | 3.0-3 | Mission mode: `/mission`, primary objective, inline buttons | ✅ 2026-12-06 |
 | 3.0-4 | Intelligent follow-ups: nudges, postponement detection, quiet hours | ✅ 2026-12-06 |
 | 3.0-5 | Smart capture classification + personal analytics | ✅ 2026-12-06 |
+| 4.0-1 | Voice notes: whisper STT → existing pipeline, dedup, retention policy, deadline confirmation | ✅ 2026-12-07 |
+| 4.0-2 | Desktop foundation: agent daemon, device pairing, task ledger, approvals, emergency stop | ⏳ next |
+| 4.0-3 | Computer execution: AgentAdapter (OpenCode/OpenMausBot), controlled terminal | ⏳ |
+| 4.0-4 | Watchtower: monitors, snapshots, change alerts | ⏳ |
+| 4.0-5 | Automation ecosystem: n8n webhooks, GitHub Actions dispatch | ⏳ |
+| 4.0-6 | Voice-first desktop: push-to-talk, wake word, TTS | ⏳ |
 
-Run tests: `cd bot && npm test` (130 unit tests, vitest).
+Run tests: `cd bot && npm test` (160 unit tests, vitest).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
+Deploy: `cd bot && npx wrangler deploy` (from `orbit-v4/bot` — same Worker, same D1).
 
 ## Architecture
 

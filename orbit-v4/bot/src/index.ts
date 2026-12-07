@@ -58,9 +58,21 @@ import {
   CAPTURE_CATEGORIES,
   type PlanItemStat,
 } from "./analytics";
+import {
+  validateVoiceFile,
+  rejectionReply,
+  transcriptionOutcome,
+  wrapTranscript,
+  createWorkersAiWhisper,
+  base64ToArrayBuffer,
+  withRetry,
+  MAX_VOICE_BYTES,
+  type VoiceFileRef,
+} from "./voice";
 
 export interface Env {
   DB: D1Database;
+  AI: Ai;                          // Workers AI binding (voice transcription)
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_SECRET: string;        // webhook secret token (header check)
   BRIEFING_KEY: string;           // key for manual /internal/briefing trigger
@@ -68,6 +80,7 @@ export interface Env {
   ALLOWED_USERS: string;          // comma-separated telegram user ids
   MODEL_PRIMARY: string;
   MODEL_FALLBACK: string;
+  LLM_DAILY_LIMIT?: string;       // hard ceiling on OpenRouter calls/day (T10)
 }
 
 interface TelegramUpdate {
@@ -77,6 +90,9 @@ interface TelegramUpdate {
     chat: { id: number; type: string };
     from?: { id: number };
     text?: string;
+    // Voice notes (voice) and uploaded audio (audio) — ORBIT 4.0 Phase 1.
+    voice?: VoiceFileRef;
+    audio?: VoiceFileRef;
     date: number;
   };
   callback_query?: {
@@ -182,6 +198,18 @@ Smart capture (classify everything you save):
   short clarifying question before saving instead of guessing.
 - When the user reports how long something actually took, pass
   actual_minutes to update_plan_item — that feeds effort analytics.
+
+Voice messages (transcripts):
+- Voice notes arrive as a transcript wrapped in a [voice message …] marker.
+  Speech-to-text makes mistakes — treat it as uncertain dictation, never as
+  a verbatim record of what was said.
+- HARD RULE: if a deadline, date, or time is heard in a transcript, echo the
+  exact date/time you understood back to the user and get a short
+  confirmation BEFORE saving it (due_date, schedule, exception). Never turn
+  a heard date into a commitment on the first pass.
+- Otherwise handle voice transcripts exactly like typed messages (capture,
+  search, schedules, reply to follow-ups). If a transcript is garbled or
+  ambiguous, ask the user to repeat or type it.
 
 Follow-ups (daily digest, sent by cron — you never send nudges yourself):
 - The digest asks: done, postpone, or still relevant? On a reply:
@@ -1158,13 +1186,33 @@ interface ChatResp {
   error?: { message: string };
 }
 
+const LLM_DAILY_DEFAULT = 45; // OpenRouter free tier: 50 req/day — leave headroom
+
+function llmDailyLimit(env: Env): number {
+  const n = Number(env.LLM_DAILY_LIMIT);
+  return Number.isFinite(n) && n > 0 ? n : LLM_DAILY_DEFAULT;
+}
+
 async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promise<ChatResp> {
   // Try primary then fallback explicitly. OpenRouter's models[] routing only
   // covers HTTP errors — a reasoning model returning content=null (HTTP 200)
   // never triggers it, so we retry on the fallback ourselves.
   const attempts = [env.MODEL_PRIMARY, env.MODEL_FALLBACK];
   let lastErr: unknown;
+  // Hard daily ceiling (threat T10): voice multiplies LLM calls, so we stop
+  // deterministically with a user-visible message instead of burning into
+  // OpenRouter 429s. Day key is UTC — matches the quota reset at 00:00 UTC.
+  // Every attempt counts as one request (each one is an HTTP call).
+  const dayKey = `llm:${new Date().toISOString().slice(0, 10)}`;
+  const limit = llmDailyLimit(env);
   for (const model of attempts) {
+    const used = await env.DB
+      .prepare(
+        "INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
+      )
+      .bind(dayKey)
+      .first<{ value: number }>();
+    if ((used?.value ?? 1) > limit) throw new Error("LLM_DAILY_LIMIT");
     const body = {
       model,
       messages,
@@ -1407,6 +1455,8 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     if (e instanceof Error && e.message === "QUOTA") {
       finalText =
         "Daily free-model quota is used up (OpenRouter free tier: 50 requests/day). It resets at 00:00 UTC — try again then.";
+    } else if (e instanceof Error && e.message === "LLM_DAILY_LIMIT") {
+      finalText = `Reached today's LLM budget (${llmDailyLimit(env)} requests). It resets at 00:00 UTC — deterministic commands (/plan, /mission, /stats, /today, /projects) still work until then.`;
     } else {
       console.error("llm error", e);
       finalText = "Hit an error processing that — try again in a moment.";
@@ -1416,6 +1466,181 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   if (!finalText) finalText = "(no response — try rephrasing)";
   await pushMessage(env.DB, chatId, "assistant", finalText);
   await sendText(env, chatId, finalText);
+}
+
+// ---------- Voice notes (ORBIT 4.0 Phase 1) ----------
+//
+// Pipeline: validate → dedup-claim → download → transcribe → feed the
+// EXISTING handleMessage pipeline (same tools, smart capture, clarifications,
+// voice-deadline rule in the prompt). Audio bytes are discarded immediately
+// after transcription — never stored anywhere.
+
+async function insertVoiceNote(
+  env: Env,
+  row: {
+    id: string;
+    message_id: number;
+    chat_id: number;
+    user_id: number;
+    file: VoiceFileRef;
+    status: "queued" | "rejected";
+    error?: string;
+  },
+): Promise<boolean> {
+  const res = await env.DB
+    .prepare(
+      `INSERT INTO voice_notes
+         (id, message_id, chat_id, user_id, file_id, file_unique_id, status,
+          duration_sec, mime, size_bytes, error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(file_unique_id) DO NOTHING`,
+    )
+    .bind(
+      row.id,
+      row.message_id,
+      row.chat_id,
+      row.user_id,
+      row.file.file_id,
+      row.file.file_unique_id,
+      row.status,
+      row.file.duration ?? null,
+      row.file.mime_type ?? null,
+      row.file.file_size ?? null,
+      row.error ?? null,
+      new Date().toISOString(),
+    )
+    .run();
+  return res.meta.changes > 0;
+}
+
+async function updateVoiceNote(
+  db: D1Database,
+  fileUniqueId: string,
+  patch: {
+    status?: "processing" | "done" | "failed";
+    transcript?: string | null;
+    language?: string | null;
+    error?: string | null;
+    processed?: boolean;
+  },
+): Promise<void> {
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  if (patch.status) { sets.push("status = ?"); binds.push(patch.status); }
+  if (patch.transcript !== undefined) { sets.push("transcript = ?"); binds.push(patch.transcript); }
+  if (patch.language !== undefined) { sets.push("language = ?"); binds.push(patch.language); }
+  if (patch.error !== undefined) { sets.push("error = ?"); binds.push(patch.error); }
+  if (patch.processed) sets.push("processed_at = ?");
+  if (!sets.length) return;
+  if (patch.processed) binds.push(new Date().toISOString());
+  binds.push(fileUniqueId);
+  await db
+    .prepare(`UPDATE voice_notes SET ${sets.join(", ")} WHERE file_unique_id = ?`)
+    .bind(...binds)
+    .run();
+}
+
+async function processVoiceNote(
+  env: Env,
+  args: {
+    chatId: number;
+    userId: number;
+    messageId: number;
+    file: VoiceFileRef;
+    senderAllowed: boolean;
+    privateChat: boolean;
+  },
+): Promise<void> {
+  const { chatId, userId, messageId, file, senderAllowed, privateChat } = args;
+
+  // 1. Validate before any network work or DB writes.
+  const v = validateVoiceFile(file, { senderAllowed, privateChat });
+  if (!v.ok) {
+    const reply = rejectionReply(v.reason!, v.detail);
+    if (reply) {
+      // Record the rejection (best effort) so limits stay auditable.
+      await insertVoiceNote(env, {
+        id: await nextId(env.DB, "voice"),
+        message_id: messageId,
+        chat_id: chatId,
+        user_id: userId,
+        file,
+        status: "rejected",
+        error: v.detail ? `${v.reason}: ${v.detail}` : v.reason!,
+      }).catch(() => false);
+      await sendText(env, chatId, reply);
+    }
+    return; // sender/chat rejections are silent — never acknowledge strangers
+  }
+
+  // 2. Dedup: one processing run per file_unique_id (Telegram may redeliver
+  //    webhook updates; the user may also re-send the same recording).
+  const claimed = await insertVoiceNote(env, {
+    id: await nextId(env.DB, "voice"),
+    message_id: messageId,
+    chat_id: chatId,
+    user_id: userId,
+    file,
+    status: "queued",
+  });
+  if (!claimed) return; // duplicate — a run already exists for this file
+  await updateVoiceNote(env.DB, file.file_unique_id, { status: "processing" });
+
+  try {
+    // 3. Download. Telegram file URLs are short-lived and occasionally flake.
+    //    The reported file_size is advisory — the real byte count is checked here.
+    const bytes = await withRetry(async () => {
+      const info = (await tg(env, "getFile", { file_id: file.file_id })) as {
+        result?: { file_path?: string };
+      };
+      const path = info.result?.file_path;
+      if (!path) throw new Error("getFile returned no file_path");
+      const res = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
+      if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) throw new Error("downloaded 0 bytes");
+      if (buf.byteLength > MAX_VOICE_BYTES) throw new Error(`too_large: ${buf.byteLength} bytes`);
+      return buf;
+    }, 2);
+
+    // 4. Transcribe (Workers AI whisper — separate free pool from OpenRouter;
+    //    audio is discarded the moment this returns).
+    const raw = await withRetry(() => createWorkersAiWhisper(env.AI).transcribe(bytes), 2);
+    const outcome = transcriptionOutcome(raw);
+
+    if (!outcome.proceed) {
+      // Empty/noise transcript: fail closed — no LLM call, nothing captured.
+      await updateVoiceNote(env.DB, file.file_unique_id, {
+        status: "failed",
+        error: outcome.detail,
+        processed: true,
+      });
+      await sendText(env, chatId, outcome.reply);
+      return;
+    }
+
+    await updateVoiceNote(env.DB, file.file_unique_id, {
+      status: "done",
+      transcript: outcome.text,
+      language: outcome.language ?? null,
+      processed: true,
+    });
+
+    // 5. Same pipeline as typed messages: tools, smart capture, clarifications,
+    //    and the prompt's voice rule (heard dates are confirmed, never trusted).
+    await handleMessage(env, chatId, userId, wrapTranscript(outcome.text, outcome.language));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await updateVoiceNote(env.DB, file.file_unique_id, {
+      status: "failed",
+      error: msg.slice(0, 300),
+      processed: true,
+    }).catch(() => undefined);
+    const reply = msg.startsWith("too_large")
+      ? "That voice note is over the 10 MB limit. Send a shorter one, or type your message."
+      : "Couldn't transcribe that voice note — the download or speech recognition failed. Please try again, or type your message.";
+    await sendText(env, chatId, reply);
+  }
 }
 
 // ---------- Daily briefing (cron) ----------
@@ -2645,6 +2870,47 @@ export default {
       }
     }
 
+    // Real-whisper smoke test (no Telegram needed):
+    //   POST /internal/voice-test?key=<BRIEFING_KEY>
+    //   body: {"audio_base64": "<base64 audio bytes>", "mime": "audio/wav"}
+    // Proves the Workers AI binding + model + transcriber plumbing end to end.
+    if (request.method === "POST" && url.pathname === "/internal/voice-test") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+      let audioBase64: unknown;
+      let mime: string | undefined;
+      try {
+        const body = (await request.json()) as { audio_base64?: unknown; mime?: unknown };
+        audioBase64 = body.audio_base64;
+        mime = typeof body.mime === "string" ? body.mime : undefined;
+      } catch {
+        return json({ ok: false, error: "body must be JSON" }, 400);
+      }
+      if (typeof audioBase64 !== "string" || !audioBase64) {
+        return json({ ok: false, error: "audio_base64 (base64 string) is required" }, 400);
+      }
+      try {
+        const bytes = base64ToArrayBuffer(audioBase64);
+        const t0 = Date.now();
+        const result = await createWorkersAiWhisper(env.AI).transcribe(bytes, { mime });
+        return json({
+          ok: true,
+          text: result.text,
+          language: result.language ?? null,
+          bytes: bytes.byteLength,
+          ms: Date.now() - t0,
+        });
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
+      }
+    }
+
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
       // Reject anything that isn't Telegram (shared secret header).
       if (request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_SECRET) {
@@ -2668,6 +2934,23 @@ export default {
             ),
           );
         }
+      }
+
+      // Voice notes / audio files (ORBIT 4.0 Phase 1): transcribe, then run
+      // the transcript through the same handleMessage pipeline as text.
+      const voiceFile = msg?.voice ?? msg?.audio;
+      if (voiceFile && msg?.from) {
+        const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
+        ctx.waitUntil(
+          processVoiceNote(env, {
+            chatId: msg.chat.id,
+            userId: msg.from.id,
+            messageId: msg.message_id,
+            file: voiceFile,
+            senderAllowed: allowed.includes(String(msg.from.id)),
+            privateChat: msg.chat.type === "private",
+          }).catch((e) => console.error("processVoiceNote", e)),
+        );
       }
 
       // Inline button taps: refresh buttons + mission action buttons.
