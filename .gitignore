@@ -27,6 +27,10 @@ ORBIT-backup/
 node_modules/
 .wrangler/
 
+# Build output (rebuild with `npm run build`; lockfiles ARE committed)
+dist/
+*.tsbuildinfo
+
 # Editor / OS noise
 .vscode/
 .idea/

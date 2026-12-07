@@ -69,6 +69,28 @@ import {
   MAX_VOICE_BYTES,
   type VoiceFileRef,
 } from "./voice";
+import {
+  ACTIONS,
+  ACTION_NAMES,
+  validateTaskRequest,
+  canTransition,
+  isTerminal,
+  isExpired,
+  taskExpiry,
+  approvalMatchesTask,
+  approvalPrompt,
+  canonicalJson,
+  generateDeviceToken,
+  hashToken,
+  hashEquals,
+  generatePairingCode,
+  dispatchBlocked,
+  verifyCompletion,
+  formatTaskList,
+  APPROVAL_TTL_MS,
+  type TaskStatus,
+  type EstopState,
+} from "./device";
 
 export interface Env {
   DB: D1Database;
@@ -198,6 +220,18 @@ Smart capture (classify everything you save):
   short clarifying question before saving instead of guessing.
 - When the user reports how long something actually took, pass
   actual_minutes to update_plan_item — that feeds effort analytics.
+
+Desktop device tasks (your laptop, via the task ledger):
+- When the user asks you to DO something on their computer, call request_task
+  with the closest catalogued action. You may only request actions from the
+  catalog the tool returns — there is no arbitrary shell, ever.
+- READ/PREPARE/EXECUTE tasks run without approval (audited, cancellable).
+  SENSITIVE tasks are queued for explicit approval — tell the user you've
+  requested approval and what exactly is pending; never imply it is running.
+- After requesting, give the task id. The user checks progress with /tasks.
+  Only the ledger reports COMPLETED — you never claim a task succeeded.
+- If a task fails, relay the ledger's error honestly. Do not retry
+  SENSITIVE tasks after a denial.
 
 Voice messages (transcripts):
 - Voice notes arrive as a transcript wrapped in a [voice message …] marker.
@@ -646,6 +680,43 @@ const TOOLS = [
           status: { type: "string", enum: ["active", "done", "archived"] },
         },
         required: ["record_id", "status"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "request_task",
+      description:
+        `Request an action on the user's paired desktop device. Only these actions exist (no arbitrary shell): ${ACTION_NAMES.join(", ")}. `
+        + "READ/PREPARE/EXECUTE run automatically (audited); SENSITIVE queues for the user's explicit approval. "
+        + "Returns the task id and ledger status — never claim success yourself.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ACTION_NAMES },
+          params: {
+            type: "object",
+            description:
+              "Action params: list_dir/read_file/delete_path={path}, write_draft={path,content}, open_app={app}, run_script={script_id,args}, send_message_external={channel,target,body}",
+          },
+          reason: { type: "string", description: "One line: why the user wants this" },
+        },
+        required: ["action", "params"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_task",
+      description: "Check the ledger status of a device task by id (orbit-task-…). Use when the user asks if something finished.",
+      parameters: {
+        type: "object",
+        properties: {
+          task_id: { type: "string" },
+        },
+        required: ["task_id"],
       },
     },
   },
@@ -1347,6 +1418,123 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  // ---------- Device/task commands (ORBIT 4.0 Phase 2) — deterministic ----------
+
+  if (trimmed === "/tasks") {
+    const rows = await env.DB
+      .prepare(
+        "SELECT id, action, category, status, reason, created_at, expires_at, error FROM tasks ORDER BY created_at DESC LIMIT 15",
+      )
+      .all<{
+        id: string; action: string; category: "READ" | "PREPARE" | "EXECUTE" | "SENSITIVE";
+        status: TaskStatus; reason: string | null; created_at: string; expires_at: string; error: string | null;
+      }>();
+    await sendText(env, chatId, formatTaskList(rows.results ?? []));
+    return;
+  }
+
+  if (trimmed.startsWith("/task ")) {
+    await sendText(env, chatId, await taskLine(env, trimmed.slice(6).trim()));
+    return;
+  }
+
+  if (trimmed.startsWith("/approve ") || trimmed.startsWith("/deny ")) {
+    const isApprove = trimmed.startsWith("/approve ");
+    const taskId = trimmed.slice(isApprove ? 9 : 5).trim();
+    const res = await decideApproval(env, taskId, isApprove ? "approved" : "denied", `telegram:${userId}`);
+    await sendText(env, chatId, res.message);
+    // If approved and a device exists, note the handoff.
+    return;
+  }
+
+  if (trimmed === "/estop" || trimmed.startsWith("/estop ")) {
+    const arg = trimmed.slice(6).trim().toLowerCase();
+    const current = await getEstop(env);
+    if (arg === "on" || arg === "off") {
+      const next: EstopState =
+        arg === "on"
+          ? { active: true, since: new Date().toISOString(), by: `telegram:${userId}` }
+          : { active: false };
+      await setEstop(env, next);
+      await audit(env, `telegram:${userId}`, arg === "on" ? "estop_on" : "estop_off");
+      if (arg === "on") {
+        // Cancel everything in flight — stop means stop.
+        const inflight = await env.DB
+          .prepare("UPDATE tasks SET status = 'CANCELLED', error = 'emergency stop', updated_at = ? WHERE status IN ('QUEUED','RUNNING','VERIFYING','WAITING_FOR_DEVICE') RETURNING id")
+          .bind(new Date().toISOString())
+          .all<{ id: string }>();
+        for (const t of inflight.results ?? []) {
+          await audit(env, `telegram:${userId}`, "task_cancelled", t.id, undefined, "estop");
+        }
+        await sendText(env, chatId, `🛑 EMERGENCY STOP ON — ${inflight.results?.length ?? 0} queued/running task(s) cancelled. Nothing will claim or run until /estop off.`);
+      } else {
+        await sendText(env, chatId, "✅ Emergency stop lifted — devices may claim tasks again.");
+      }
+    } else {
+      await sendText(
+        env,
+        chatId,
+        current.active
+          ? `🛑 Emergency stop is ON${current.since ? ` since ${current.since}` : ""}${current.by ? ` (by ${current.by})` : ""}. All dispatch paused. /estop off to resume.`
+          : "Emergency stop is off. /estop on to halt all device work immediately.",
+      );
+    }
+    return;
+  }
+
+  if (trimmed === "/devices") {
+    const rows = await env.DB
+      .prepare("SELECT id, name, status, platform, paired_at, last_seen_at FROM devices ORDER BY paired_at DESC")
+      .all<{ id: string; name: string; status: string; platform: string | null; paired_at: string; last_seen_at: string | null }>();
+    const list = rows.results ?? [];
+    const estop = await getEstop(env);
+    const md = list.length
+      ? list.map((d) => `${d.id} · ${d.name} [${d.status}] ${d.platform ?? "?"} — last seen ${d.last_seen_at ?? "never"}`).join("\n")
+      : "No devices paired. Use /pair <name> to start.";
+    await sendText(env, chatId, `Devices:\n${md}\n\nDispatch: ${estop.active ? "🛑 ESTOP ACTIVE" : "normal"} · ${list.filter((d) => d.status === "active").length} active`);
+    return;
+  }
+
+  if (trimmed.startsWith("/pair")) {
+    const name = trimmed.slice(5).trim() || "desktop";
+    if (!/^[a-zA-Z0-9 _-]{1,32}$/.test(name)) {
+      await sendText(env, chatId, "Device name: letters/digits/space/_/- only, max 32 chars. Example: /pair laptop");
+      return;
+    }
+    const code = generatePairingCode();
+    const payload = JSON.stringify({ code, name, by: `telegram:${userId}`, created: new Date().toISOString() });
+    await env.DB
+      .prepare("INSERT INTO meta (key, value) VALUES ('pairing', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+      .bind(payload, payload)
+      .run();
+    await audit(env, `telegram:${userId}`, "pairing_code_issued", undefined, undefined, name);
+    await sendText(
+      env,
+      chatId,
+      `Pairing code for "${name}": ${code}\n\nOn the device, run:\n  node orbit-v4/desktop/dist/index.js pair --server https://orbit-bot.aaravdevs.workers.dev --code ${code}\n\nCode expires in 10 minutes and is single-use.`,
+    );
+    return;
+  }
+
+  if (trimmed.startsWith("/revoke ")) {
+    const devId = trimmed.slice(8).trim();
+    const res = await env.DB
+      .prepare("UPDATE devices SET status = 'revoked' WHERE id = ? AND status = 'active'")
+      .bind(devId)
+      .run();
+    if (res.meta.changes > 0) {
+      await env.DB
+        .prepare("UPDATE tasks SET status = 'CANCELLED', error = 'device revoked', updated_at = ? WHERE device_id = ? AND status IN ('QUEUED','RUNNING','VERIFYING','WAITING_FOR_DEVICE')")
+        .bind(new Date().toISOString(), devId)
+        .run();
+      await audit(env, `telegram:${userId}`, "device_revoked", undefined, devId);
+      await sendText(env, chatId, `Revoked ${devId} — its token is dead and its queued work cancelled.`);
+    } else {
+      await sendText(env, chatId, `No active device ${devId}. See /devices.`);
+    }
+    return;
+  }
+
   await pushMessage(env.DB, chatId, "user", trimmed);
   const history = await loadHistory(env.DB, chatId);
 
@@ -1437,6 +1625,26 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
               output = await projectDetail(env, String(args.project_id ?? ""));
             } else if (call.function.name === "set_record_status") {
               output = await setRecordStatus(env, args);
+            } else if (call.function.name === "request_task") {
+              const res = await createTask(
+                env,
+                { action: String(args.action ?? ""), params: (args.params as Record<string, unknown>) ?? {} },
+                `model:${userId}`,
+                chatId,
+                typeof args.reason === "string" ? args.reason.slice(0, 300) : undefined,
+              );
+              if (!res.ok) {
+                output = `error: ${res.error}`;
+              } else {
+                // Approval notice is sent as a separate message below the reply.
+                if (res.approval) {
+                  await pushMessage(env.DB, chatId, "assistant", res.approval);
+                  await sendText(env, chatId, res.approval);
+                }
+                output = `task ${res.task_id} created with status ${res.status}. Do not claim it succeeded — the user checks /tasks.`;
+              }
+            } else if (call.function.name === "get_task") {
+              output = await taskLine(env, String(args.task_id ?? ""));
             } else {
               output = `unknown tool ${call.function.name}`;
             }
@@ -1641,6 +1849,318 @@ async function processVoiceNote(
       : "Couldn't transcribe that voice note — the download or speech recognition failed. Please try again, or type your message.";
     await sendText(env, chatId, reply);
   }
+}
+
+// ---------- Device tasks (ORBIT 4.0 Phase 2) ----------
+
+async function audit(
+  env: Env,
+  actor: string,
+  event: string,
+  taskId?: string,
+  deviceId?: string,
+  detail?: string,
+): Promise<void> {
+  await env.DB
+    .prepare(
+      "INSERT INTO audit_log (ts, actor, event, task_id, device_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new Date().toISOString(), actor, event, taskId ?? null, deviceId ?? null, detail ?? null)
+    .run()
+    .catch((e) => console.error("audit", e));
+}
+
+async function getEstop(env: Env): Promise<EstopState> {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'estop'").first<{ value: string }>();
+  if (!row) return { active: false };
+  try {
+    const parsed = JSON.parse(row.value) as EstopState;
+    return { active: !!parsed.active, since: parsed.since, by: parsed.by };
+  } catch {
+    return { active: false };
+  }
+}
+
+async function setEstop(env: Env, state: EstopState): Promise<void> {
+  await env.DB
+    .prepare(
+      "INSERT INTO meta (key, value) VALUES ('estop', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+    )
+    .bind(JSON.stringify(state), JSON.stringify(state))
+    .run();
+}
+
+/**
+ * Create a task from a validated request. Category comes from the catalog —
+ * never from input. SENSITIVE tasks get an approval row bound to the exact
+ * action+params and start in WAITING_FOR_APPROVAL; everything else starts
+ * QUEUED (or WAITING_FOR_DEVICE when no device is paired).
+ */
+async function createTask(
+  env: Env,
+  req: { action: string; params: Record<string, unknown> },
+  requestedBy: string,
+  chatId: number,
+  reason?: string,
+): Promise<{ ok: true; task_id: string; status: TaskStatus; approval?: string } | { ok: false; error: string }> {
+  const v = validateTaskRequest(req);
+  if (!v.ok) return { ok: false, error: v.error };
+
+  const estop = await getEstop(env);
+  if (estop.active) {
+    return { ok: false, error: "emergency stop is active — /estop off before queueing new work" };
+  }
+
+  const device = await env.DB
+    .prepare("SELECT id FROM devices WHERE status = 'active' ORDER BY last_seen_at DESC LIMIT 1")
+    .first<{ id: string }>();
+  const category = v.action.category;
+  const sensitive = category === "SENSITIVE";
+  const now = Date.now();
+  const status: TaskStatus = sensitive
+    ? "WAITING_FOR_APPROVAL"
+    : device
+      ? "QUEUED"
+      : "WAITING_FOR_DEVICE";
+
+  const taskId = await nextId(env.DB, "task");
+  const paramsJson = canonicalJson(v.params);
+  // Sensitive tasks must be decided within 30 min (approval TTL); ordinary
+  // tasks get the standard 24 h window.
+  const finalExpires = sensitive
+    ? new Date(now + APPROVAL_TTL_MS).toISOString()
+    : taskExpiry(category, now);
+
+  await env.DB
+    .prepare(
+      `INSERT INTO tasks (id, device_id, action, params_json, category, status, reason, requested_by, chat_id, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      taskId,
+      device?.id ?? null,
+      v.action.name,
+      paramsJson,
+      category,
+      status,
+      reason ?? null,
+      requestedBy,
+      chatId,
+      new Date(now).toISOString(),
+      new Date(now).toISOString(),
+      finalExpires,
+    )
+    .run();
+
+  let approvalPromptText: string | undefined;
+  if (sensitive) {
+    const aprId = await nextId(env.DB, "apr");
+    await env.DB
+      .prepare(
+        `INSERT INTO approvals (id, task_id, status, action, params_json, requested_at, expires_at)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
+      )
+      .bind(aprId, taskId, v.action.name, paramsJson, new Date(now).toISOString(), finalExpires)
+      .run();
+    approvalPromptText = approvalPrompt({
+      id: taskId,
+      action: v.action.name,
+      params_json: paramsJson,
+      reason: reason ?? null,
+      expires_at: finalExpires,
+    });
+  }
+
+  await audit(env, requestedBy, "task_created", taskId, device?.id, `${category}/${v.action.name} → ${status}`);
+  return { ok: true, task_id: taskId, status, ...(approvalPromptText ? { approval: approvalPromptText } : {}) };
+}
+
+/** Claim due tasks for a device: QUEUED/WAITING_FOR_DEVICE → RUNNING (atomic per task). */
+async function claimTasks(env: Env, deviceId: string, limit = 5): Promise<Array<{ id: string; action: string; params_json: string }>> {
+  const estop = await getEstop(env);
+  if (dispatchBlocked(estop, "RUNNING")) return [];
+  const now = Date.now();
+  const due = await env.DB
+    .prepare(
+      `SELECT id, action, params_json FROM tasks
+       WHERE status IN ('QUEUED', 'WAITING_FOR_DEVICE') AND (device_id IS NULL OR device_id = ?) AND expires_at > ?
+       ORDER BY created_at ASC LIMIT ?`,
+    )
+    .bind(deviceId, new Date(now).toISOString(), limit)
+    .all<{ id: string; action: string; params_json: string }>();
+  const claimed: Array<{ id: string; action: string; params_json: string }> = [];
+  for (const t of due.results ?? []) {
+    // Atomic claim: only one writer wins the transition edge.
+    const res = await env.DB
+      .prepare(
+        "UPDATE tasks SET status = 'RUNNING', claimed_at = ?, updated_at = ?, attempts = attempts + 1, device_id = ? WHERE id = ? AND status IN ('QUEUED', 'WAITING_FOR_DEVICE')",
+      )
+      .bind(new Date(now).toISOString(), new Date(now).toISOString(), deviceId, t.id)
+      .run();
+    if (res.meta.changes > 0) {
+      claimed.push(t);
+      await audit(env, `device:${deviceId}`, "task_claimed", t.id, deviceId);
+    }
+  }
+  return claimed;
+}
+
+/**
+ * Dead-daemon recovery: a RUNNING task whose claim is stale (no completion)
+ * goes back to QUEUED for retry, or FAILED after max attempts. Called on
+ * every poll so a crashed agent never wedges the ledger.
+ */
+async function recoverStaleClaims(env: Env): Promise<void> {
+  const cutoff = new Date(Date.now() - 2 * 60 * 1000).toISOString(); // 2 min stale window
+  const stale = await env.DB
+    .prepare("SELECT id, attempts FROM tasks WHERE status = 'RUNNING' AND claimed_at < ?")
+    .bind(cutoff)
+    .all<{ id: string; attempts: number }>();
+  for (const t of stale.results ?? []) {
+    if (t.attempts >= 3) {
+      await env.DB
+        .prepare("UPDATE tasks SET status = 'FAILED', error = 'agent stopped responding (3 attempts)', updated_at = ? WHERE id = ? AND status = 'RUNNING'")
+        .bind(new Date().toISOString(), t.id)
+        .run();
+      await audit(env, "system", "task_failed", t.id, undefined, "stale claim, attempts exhausted");
+    } else {
+      await env.DB
+        .prepare("UPDATE tasks SET status = 'QUEUED', claimed_at = NULL, updated_at = ? WHERE id = ? AND status = 'RUNNING'")
+        .bind(new Date().toISOString(), t.id)
+        .run();
+      await audit(env, "system", "task_requeued", t.id, undefined, "stale claim, retry");
+    }
+  }
+}
+
+/** RUNNING → VERIFYING → COMPLETED/FAILED. Never COMPLETED without verify. */
+async function completeTask(
+  env: Env,
+  taskId: string,
+  deviceId: string,
+  result: unknown,
+): Promise<{ ok: boolean; status: TaskStatus; detail: string }> {
+  const task = await env.DB
+    .prepare("SELECT id, action, params_json, category, status, device_id FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{ id: string; action: string; params_json: string; category: string; status: TaskStatus; device_id: string | null }>();
+  if (!task) return { ok: false, status: "FAILED", detail: "unknown task" };
+  if (task.device_id !== deviceId) return { ok: false, status: task.status, detail: "task not owned by this device" };
+  if (isTerminal(task.status)) {
+    // Idempotent replay: report current state, never re-transition.
+    return { ok: true, status: task.status, detail: `already ${task.status} (replay ignored)` };
+  }
+  if (task.status !== "RUNNING" && task.status !== "VERIFYING") {
+    return { ok: false, status: task.status, detail: `task is ${task.status}, not RUNNING` };
+  }
+
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("UPDATE tasks SET status = 'VERIFYING', result_json = ?, updated_at = ? WHERE id = ? AND status IN ('RUNNING','VERIFYING')")
+    .bind(JSON.stringify(result ?? null), now, taskId)
+    .run();
+
+  const action = ACTIONS[task.action];
+  let params: Record<string, unknown> = {};
+  try {
+    params = JSON.parse(task.params_json) as Record<string, unknown>;
+  } catch { /* validated at creation; fall back to {} */ }
+  const outcome = action ? verifyCompletion(action, params, result) : { verified: false, detail: "unknown action" };
+
+  const finalStatus: TaskStatus = outcome.verified ? "COMPLETED" : "FAILED";
+  if (!canTransition("VERIFYING", finalStatus)) return { ok: false, status: "FAILED", detail: "illegal transition" };
+  await env.DB
+    .prepare("UPDATE tasks SET status = ?, error = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'VERIFYING'")
+    .bind(finalStatus, outcome.verified ? null : outcome.detail, now, now, taskId)
+    .run();
+  await audit(env, `device:${deviceId}`, outcome.verified ? "task_completed" : "task_failed", taskId, deviceId, outcome.detail);
+  return { ok: outcome.verified, status: finalStatus, detail: outcome.detail };
+}
+
+/** Human-readable ledger line for /tasks and get_task. */
+async function taskLine(env: Env, taskId: string): Promise<string> {
+  const t = await env.DB
+    .prepare("SELECT id, action, category, status, reason, error, result_json, created_at, expires_at FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{
+      id: string; action: string; category: string; status: TaskStatus;
+      reason: string | null; error: string | null; result_json: string | null;
+      created_at: string; expires_at: string;
+    }>();
+  if (!t) return `No task ${taskId}.`;
+  const lines = [
+    `${t.id} · ${t.status} · ${t.category}/${t.action}`,
+    `created ${t.created_at} · expires ${t.expires_at}`,
+  ];
+  if (t.reason) lines.push(`reason: ${t.reason}`);
+  if (t.error) lines.push(`error: ${t.error}`);
+  if (t.status === "COMPLETED" && t.result_json) {
+    lines.push(`result: ${t.result_json.slice(0, 300)}`);
+  }
+  if (t.status === "WAITING_FOR_APPROVAL") lines.push(`decision: /approve ${t.id} or /deny ${t.id}`);
+  return lines.join("\n");
+}
+
+/** Approve/deny: single-use, bound to exact action+params, never expires silently. */
+async function decideApproval(
+  env: Env,
+  taskId: string,
+  decision: "approved" | "denied",
+  actor: string,
+): Promise<{ ok: boolean; message: string }> {
+  const task = await env.DB
+    .prepare("SELECT id, action, params_json, status, chat_id FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{ id: string; action: string; params_json: string; status: TaskStatus; chat_id: number | null }>();
+  if (!task) return { ok: false, message: `No task ${taskId}.` };
+  if (task.status !== "WAITING_FOR_APPROVAL") {
+    return { ok: false, message: `${taskId} is ${task.status} — nothing to decide.` };
+  }
+  const apr = await env.DB
+    .prepare("SELECT id, status, action, params_json, expires_at FROM approvals WHERE task_id = ?")
+    .bind(taskId)
+    .first<{ id: string; status: string; action: string; params_json: string; expires_at: string }>();
+  if (!apr) return { ok: false, message: `No approval on record for ${taskId}.` };
+  if (apr.status !== "pending") return { ok: false, message: `Approval already ${apr.status} (single-use).` };
+  if (isExpired(apr.expires_at, Date.now())) {
+    await env.DB.prepare("UPDATE approvals SET status = 'expired', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'")
+      .bind(new Date().toISOString(), actor, apr.id).run();
+    await env.DB.prepare("UPDATE tasks SET status = 'EXPIRED', error = 'approval expired', updated_at = ? WHERE id = ? AND status = 'WAITING_FOR_APPROVAL'")
+      .bind(new Date().toISOString(), taskId).run();
+    await audit(env, actor, "approval_expired", taskId, undefined, apr.expires_at);
+    return { ok: false, message: `Approval for ${taskId} expired at ${apr.expires_at} — task marked EXPIRED.` };
+  }
+  // Binding: approval must match the task byte-for-byte on action+params.
+  if (!approvalMatchesTask(apr, task)) {
+    await audit(env, actor, "approval_binding_mismatch", taskId, undefined, "approval does not match task — refused");
+    return { ok: false, message: `Refused: approval binding mismatch on ${taskId}.` };
+  }
+
+  const now = new Date().toISOString();
+  // Single-use: flip pending → decided atomically.
+  const res = await env.DB
+    .prepare("UPDATE approvals SET status = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'")
+    .bind(decision, now, actor, apr.id)
+    .run();
+  if (res.meta.changes === 0) return { ok: false, message: "Approval already decided (race)." };
+
+  if (decision === "approved") {
+    const device = await env.DB
+      .prepare("SELECT id FROM devices WHERE status = 'active' ORDER BY last_seen_at DESC LIMIT 1")
+      .first<{ id: string }>();
+    await env.DB
+      .prepare("UPDATE tasks SET status = ?, device_id = ?, updated_at = ? WHERE id = ? AND status = 'WAITING_FOR_APPROVAL'")
+      .bind(device ? "QUEUED" : "WAITING_FOR_DEVICE", device?.id ?? null, now, taskId)
+      .run();
+    await audit(env, actor, "approved", taskId, device?.id, `${task.action} ${task.params_json.slice(0, 200)}`);
+    return { ok: true, message: `Approved ${taskId} (${task.action}) — it will run on the next device poll.` };
+  }
+  await env.DB
+    .prepare("UPDATE tasks SET status = 'CANCELLED', error = 'denied by user', updated_at = ? WHERE id = ? AND status = 'WAITING_FOR_APPROVAL'")
+    .bind(now, taskId)
+    .run();
+  await audit(env, actor, "denied", taskId, undefined, `${task.action} ${task.params_json.slice(0, 200)}`);
+  return { ok: true, message: `Denied ${taskId} (${task.action}) — task cancelled.` };
 }
 
 // ---------- Daily briefing (cron) ----------
@@ -2909,6 +3429,164 @@ export default {
       } catch (e) {
         return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
       }
+    }
+
+    // Task-ledger smoke test (no LLM needed):
+    //   POST /internal/task-test?key=<BRIEFING_KEY>
+    //   body: {"action":"system_info","params":{},"reason":"e2e"}
+    // Creates a real task through the same createTask path the model tool uses.
+    if (request.method === "POST" && url.pathname === "/internal/task-test") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) return new Response("forbidden", { status: 403 });
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      let action: unknown;
+      let params: unknown;
+      let reason: unknown;
+      try {
+        const body = (await request.json()) as { action?: unknown; params?: unknown; reason?: unknown };
+        action = body.action;
+        params = body.params;
+        reason = body.reason;
+      } catch {
+        return json({ ok: false, error: "body must be JSON" }, 400);
+      }
+      // Route to the requester's home chat so completion notices land there.
+      const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+      const chatId = home ? Number(home.value) : 0;
+      const res = await createTask(
+        env,
+        { action: String(action ?? ""), params: (params as Record<string, unknown>) ?? {} },
+        "internal:test",
+        chatId,
+        typeof reason === "string" ? reason : "internal test",
+      );
+      return json(res, res.ok ? 200 : 400);
+    }
+
+    // ---------- Device agent API (ORBIT 4.0 Phase 2) ----------
+    // Auth model: pairing exchanges a short code for a 256-bit bearer token
+    // (shown once, stored only as sha256). Poll/complete require the bearer.
+
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    // POST /device/pair { code, name, platform } → { device_id, token } (token once)
+    if (request.method === "POST" && url.pathname === "/device/pair") {
+      let body: { code?: unknown; name?: unknown; platform?: unknown };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonRes({ ok: false, error: "body must be JSON" }, 400);
+      }
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      const name = typeof body.name === "string" ? body.name.trim().slice(0, 32) : "desktop";
+      const platform = typeof body.platform === "string" ? body.platform.slice(0, 64) : null;
+      const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'pairing'").first<{ value: string }>();
+      if (!row) return jsonRes({ ok: false, error: "no pairing code requested — run /pair <name> in Telegram first" }, 403);
+      let expected = "";
+      let issuedAt = 0;
+      try {
+        const p = JSON.parse(row.value) as { code: string; created: string };
+        expected = p.code;
+        issuedAt = Date.parse(p.created);
+      } catch {
+        return jsonRes({ ok: false, error: "pairing record corrupt" }, 500);
+      }
+      // 10-minute TTL, single-use (row deleted on success or wrong-code burn).
+      if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > 10 * 60 * 1000 || !hashEquals(code, expected)) {
+        await env.DB.prepare("DELETE FROM meta WHERE key = 'pairing'").run();
+        await audit(env, "device", "pairing_failed", undefined, undefined, `ip ${request.headers.get("cf-connecting-ip") ?? "?"}`);
+        return jsonRes({ ok: false, error: "invalid or expired pairing code" }, 403);
+      }
+      await env.DB.prepare("DELETE FROM meta WHERE key = 'pairing'").run(); // single-use
+      const token = generateDeviceToken();
+      const tokenHash = await hashToken(token);
+      const deviceId = await nextId(env.DB, "dev");
+      await env.DB
+        .prepare(
+          "INSERT INTO devices (id, name, token_hash, status, platform, paired_at) VALUES (?, ?, ?, 'active', ?, ?)",
+        )
+        .bind(deviceId, name, tokenHash, platform, new Date().toISOString())
+        .run();
+      await audit(env, "device", "paired", undefined, deviceId, `${name} (${platform ?? "?"})`);
+      // token returned exactly once — never retrievable again.
+      return jsonRes({ ok: true, device_id: deviceId, token, server: url.origin });
+    }
+
+    // Shared bearer auth for poll/complete.
+    const authDevice = async (): Promise<{ id: string; name: string } | null> => {
+      const auth = request.headers.get("authorization") ?? "";
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      if (!token) return null;
+      const hash = await hashToken(token);
+      const dev = await env.DB
+        .prepare("SELECT id, name FROM devices WHERE token_hash = ? AND status = 'active'")
+        .bind(hash)
+        .first<{ id: string; name: string }>();
+      return dev ?? null;
+    };
+
+    // POST /device/poll → { estop, tasks: [{id, action, params}] }
+    // Claims due tasks atomically (QUEUED→RUNNING) and heartbeats last_seen.
+    if (request.method === "POST" && url.pathname === "/device/poll") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+      await env.DB
+        .prepare("UPDATE devices SET last_seen_at = ?, last_ip = ? WHERE id = ?")
+        .bind(new Date().toISOString(), request.headers.get("cf-connecting-ip") ?? null, device.id)
+        .run();
+      // Expire anything past its window before claiming.
+      const expired = await env.DB
+        .prepare("UPDATE tasks SET status = 'EXPIRED', error = 'expired', updated_at = ? WHERE status IN ('QUEUED','WAITING_FOR_DEVICE','WAITING_FOR_APPROVAL') AND expires_at <= ? RETURNING id")
+        .bind(new Date().toISOString(), new Date().toISOString())
+        .all<{ id: string }>();
+      for (const t of expired.results ?? []) await audit(env, "system", "task_expired", t.id, device.id);
+      await recoverStaleClaims(env);
+      const claimed = await claimTasks(env, device.id);
+      const estop = await getEstop(env);
+      return jsonRes({
+        ok: true,
+        device_id: device.id,
+        estop: estop.active,
+        tasks: claimed.map((t) => ({
+          id: t.id,
+          action: t.action,
+          params: JSON.parse(t.params_json) as Record<string, unknown>,
+        })),
+      });
+    }
+
+    // POST /device/complete { task_id, result } → VERIFYING → verified → COMPLETED/FAILED
+    if (request.method === "POST" && url.pathname === "/device/complete") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+      let body: { task_id?: unknown; result?: unknown };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonRes({ ok: false, error: "body must be JSON" }, 400);
+      }
+      const taskId = typeof body.task_id === "string" ? body.task_id : "";
+      if (!taskId) return jsonRes({ ok: false, error: "task_id required" }, 400);
+      const outcome = await completeTask(env, taskId, device.id, body.result);
+      // Completion notice goes back to the requesting chat (best effort).
+      if (outcome.status === "COMPLETED" || outcome.status === "FAILED") {
+        const task = await env.DB
+          .prepare("SELECT chat_id, action FROM tasks WHERE id = ?")
+          .bind(taskId)
+          .first<{ chat_id: number | null; action: string }>();
+        if (task?.chat_id) {
+          const notice =
+            outcome.status === "COMPLETED"
+              ? `✅ ${taskId} ${task.action} — ${outcome.detail}`
+              : `❌ ${taskId} ${task.action} FAILED — ${outcome.detail}`;
+          await sendText(env, task.chat_id, notice).catch(() => {});
+        }
+      }
+      return jsonRes({ ok: outcome.ok, status: outcome.status, detail: outcome.detail });
     }
 
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
