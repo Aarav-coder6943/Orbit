@@ -12,7 +12,7 @@ manually maintain a second brain.
 ORBIT 4.0 in progress — evolving from tracking to autonomy.
 See `docs/assessment.md` for the architecture audit and roadmap,
 `docs/voice.md` for Phase 1 details, `docs/device.md` for Phase 2 details,
-`docs/agent.md` for Phase 3 details,
+`docs/agent.md` for Phase 3 details, `docs/watchtower.md` for Phase 4 details,
 `docs/v3-plan.md` for the v3 roadmap.
 
 | Phase | Scope | Status |
