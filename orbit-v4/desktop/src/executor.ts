@@ -7,6 +7,7 @@
 
 import path from "node:path";
 import fs from "node:fs/promises";
+import type { AgentRunner } from "./opencode.js";
 
 export interface ExecResult {
   ok: boolean;
@@ -47,6 +48,9 @@ export interface ExecContext {
   root: string; // workspace root — all file ops confined here
   apps: Map<string, string>; // allowlist: app key → executable path
   scripts: Map<string, { cmd: string; args: string[] }>; // pre-registered scripts
+  channels?: Map<string, string>; // allowlist: channel key → fixed endpoint
+  agent?: AgentRunner; // Phase 3: coding-agent runner (OpenCode adapter)
+  agentTimeoutMs?: number; // hard cap on a single agent run
 }
 
 const LIST_LIMIT = 200;
@@ -166,8 +170,7 @@ export async function execSendMessageExternal(ctx: ExecContext, params: Record<s
   // Desktop-side guard: only allowlisted channels, resolved to fixed endpoints
   // in config. The server approval gate is the primary control; this is depth.
   const channel = String(params.channel ?? "").trim();
-  const endpoints = (ctx as ExecContext & { channels?: Map<string, string> }).channels;
-  const endpoint = endpoints?.get(channel);
+  const endpoint = ctx.channels?.get(channel);
   if (!endpoint) return { ok: false, error: `channel '${channel}' not configured on this device` };
   const target = String(params.target ?? "").trim();
   const body = String(params.body ?? "");
@@ -184,6 +187,108 @@ export async function execSendMessageExternal(ctx: ExecContext, params: Record<s
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+// ---------- Phase 3: coding-agent task ----------
+
+const SNAPSHOT_SKIP = new Set([".git", "node_modules", ".wrangler"]);
+const SNAPSHOT_MAX = 2000;
+
+/**
+ * Snapshot every file under root (path → mtime:size), skipping VCS/deps
+ * noise. Used to produce the changed-files evidence for agent runs —
+ * works without git, in any workspace.
+ */
+export async function snapshotDir(root: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  let entries: string[];
+  try {
+    entries = (await fs.readdir(root, { recursive: true })) as string[];
+  } catch {
+    return out;
+  }
+  for (const relRaw of entries) {
+    const parts = relRaw.split(/[\\/]/);
+    if (parts.some((p) => SNAPSHOT_SKIP.has(p))) continue;
+    if (out.size >= SNAPSHOT_MAX) break;
+    try {
+      const st = await fs.stat(path.join(root, relRaw));
+      if (!st.isFile()) continue;
+      out.set(parts.join("/"), `${st.mtimeMs}:${st.size}`);
+    } catch {
+      /* vanished between readdir and stat — ignore */
+    }
+  }
+  return out;
+}
+
+export interface SnapshotDiff {
+  added: string[];
+  modified: string[];
+  deleted: string[];
+}
+
+export function diffSnapshots(before: Map<string, string>, after: Map<string, string>): SnapshotDiff {
+  const added: string[] = [];
+  const modified: string[] = [];
+  const deleted: string[] = [];
+  for (const [k, v] of after) {
+    if (!before.has(k)) added.push(k);
+    else if (before.get(k) !== v) modified.push(k);
+  }
+  for (const k of before.keys()) if (!after.has(k)) deleted.push(k);
+  added.sort();
+  modified.sort();
+  deleted.sort();
+  return { added, modified, deleted };
+}
+
+/**
+ * Run a coding agent (OpenCode adapter) confined to a workspace dir.
+ * Evidence contract: snapshot the workspace before and after the run —
+ * the changed-files report is observed, not self-reported by the agent.
+ * The agent's VERIFICATION line is required by server-side verification.
+ */
+export async function execAgentTask(ctx: ExecContext, params: Record<string, unknown>): Promise<ExecResult> {
+  if (!ctx.agent) return { ok: false, error: "agent runner not configured on this device" };
+  const prompt = String(params.prompt ?? "");
+  if (!prompt.trim()) return { ok: false, error: "prompt required" };
+  const rawCwd = String(params.cwd ?? ".");
+  const cwdAbs =
+    rawCwd === "" || rawCwd === "." ? path.resolve(ctx.root) : resolveInRoot(ctx.root, rawCwd);
+  if (!cwdAbs) return { ok: false, error: "cwd outside workspace root" };
+
+  const before = await snapshotDir(ctx.root);
+  const run = await ctx.agent({
+    prompt,
+    cwd: cwdAbs,
+    session: typeof params.session === "string" && params.session ? params.session : undefined,
+    timeoutMs: ctx.agentTimeoutMs ?? 300_000,
+  });
+  const after = await snapshotDir(ctx.root);
+  const diff = diffSnapshots(before, after);
+  const changed_files = [...diff.added, ...diff.modified, ...diff.deleted];
+
+  if (!run.ok) {
+    return {
+      ok: false,
+      error: run.error ?? "agent run failed",
+      session_id: run.session_id,
+      summary: run.summary,
+      verification: run.verification,
+      changed_files,
+      timed_out: run.timed_out ?? false,
+    };
+  }
+  return {
+    ok: true,
+    session_id: run.session_id,
+    summary: run.summary,
+    verification: run.verification,
+    changed_files,
+    steps: run.steps,
+    ms: run.ms,
+  };
 }
 
 /** Dispatch table — mirrors the server catalog by name. */
@@ -210,6 +315,8 @@ export async function executeAction(
         return await execDeletePath(ctx, params);
       case "send_message_external":
         return await execSendMessageExternal(ctx, params);
+      case "agent_task":
+        return await execAgentTask(ctx, params);
       default:
         return { ok: false, error: `unknown action '${action}'` };
     }

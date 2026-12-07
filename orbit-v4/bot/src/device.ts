@@ -23,7 +23,7 @@ export interface ActionDef {
   // JSON-schema-lite for params (validated server-side before insert).
   params: Record<string, { type: "string" | "number" | "boolean"; required?: boolean; max?: number }>;
   // How completion is verified before COMPLETED (never claim success blind).
-  verify: "result_shape" | "file_exists" | "output_nonempty";
+  verify: "result_shape" | "file_exists" | "output_nonempty" | "agent_output";
 }
 
 export const ACTIONS: Record<string, ActionDef> = {
@@ -97,6 +97,22 @@ export const ACTIONS: Record<string, ActionDef> = {
     },
     verify: "result_shape",
   },
+  // Phase 3 — coding-agent run (OpenCode adapter). SENSITIVE: the agent can
+  // edit files and run checks inside ONE workspace-relative directory, so it
+  // goes through the same explicit-approval gate as delete/send. Completion
+  // requires a changed-files report AND the agent's verification line.
+  agent_task: {
+    name: "agent_task",
+    category: "SENSITIVE",
+    description:
+      "Run a coding agent (OpenCode) in a workspace directory to build/modify files; returns session id, changed files and the agent's VERIFICATION report",
+    params: {
+      prompt: { type: "string", required: true, max: 2000 },
+      cwd: { type: "string", max: 256 },
+      session: { type: "string", max: 64 },
+    },
+    verify: "agent_output",
+  },
 };
 
 export const ACTION_NAMES = Object.keys(ACTIONS);
@@ -150,6 +166,23 @@ export interface TaskRequest {
 export type RequestError = { ok: false; error: string } | { ok: true; action: ActionDef; params: Record<string, unknown> };
 
 /**
+ * Workspace-relative path safety for agent cwd (and similar params).
+ * Rejects anything that could escape the workspace root: absolute paths,
+ * drive letters, UNC, `..` segments, null bytes. Returns a normalized
+ * relative path ("" means the root itself, which IS allowed for cwd).
+ */
+export function isSafeWorkspacePath(p: string): string | null {
+  if (typeof p !== "string" || p.length > 256) return null;
+  if (p.includes("\0")) return null;
+  if (p.startsWith("/") || p.startsWith("\\")) return null;
+  if (/^[a-zA-Z]:/.test(p)) return null; // drive letter
+  if (p.startsWith("\\\\")) return null; // UNC
+  const norm = p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+  if (norm.split("/").some((seg) => seg === "..")) return null;
+  return norm; // "" = workspace root
+}
+
+/**
  * Validate an incoming task request against the closed catalog.
  * Type-checks and length-caps every param; unknown params are rejected
  * (typos must fail loud, not silently drop). Never trusts a category claim.
@@ -189,6 +222,14 @@ export function validateTaskRequest(req: TaskRequest): RequestError {
       if (typeof value !== "boolean") return { ok: false, error: `param '${key}' must be a boolean` };
       out[key] = value;
     }
+  }
+  // Cross-field security checks (beyond type/length).
+  if (action.name === "agent_task" && typeof out.cwd === "string") {
+    const safe = isSafeWorkspacePath(out.cwd);
+    if (safe === null) {
+      return { ok: false, error: "param 'cwd' must be a workspace-relative path (no absolute paths, drive letters or '..')" };
+    }
+    out.cwd = safe;
   }
   return { ok: true, action, params: out };
 }
@@ -371,6 +412,34 @@ export function verifyCompletion(
         return { verified: false, detail: "result.output missing/empty — cannot confirm the run did anything" };
       }
       return { verified: true, detail: `output ${out.length} chars` };
+    }
+    case "agent_output": {
+      // Contract: an agent run only succeeds with ALL of —
+      //   session_id (which agent session ran), summary (what it did),
+      //   changed_files (evidence of actual file effects), verification
+      //   (the agent's own VERIFICATION: line — what it checked + outcome).
+      if (typeof r.ok !== "boolean" || !r.ok) {
+        return { verified: false, detail: `daemon reported failure: ${String(r.error ?? "unknown")}` };
+      }
+      if (typeof r.session_id !== "string" || r.session_id.trim().length === 0) {
+        return { verified: false, detail: "missing session_id — no agent session to attribute the run to" };
+      }
+      if (typeof r.summary !== "string" || r.summary.trim().length === 0) {
+        return { verified: false, detail: "missing summary — agent did not report what it did" };
+      }
+      if (!Array.isArray(r.changed_files)) {
+        return { verified: false, detail: "missing changed_files report — no evidence of file effects" };
+      }
+      if (typeof r.verification !== "string" || r.verification.trim().length === 0) {
+        return {
+          verified: false,
+          detail: "missing verification report — agent must end with a VERIFICATION: line; refusing to claim success",
+        };
+      }
+      return {
+        verified: true,
+        detail: `session ${r.session_id}, ${r.changed_files.length} changed file(s), verified: ${r.verification.slice(0, 120)}`,
+      };
     }
     default:
       return { verified: false, detail: "unknown verification mode" };

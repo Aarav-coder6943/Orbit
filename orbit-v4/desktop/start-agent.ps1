@@ -15,16 +15,18 @@ if (-not $node) { throw "node not found on PATH" }
 
 if ($Stop) {
     $procs = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
-        Where-Object { $_.CommandLine -like "*orbit-v4\desktop\dist\index.js run*" }
+        Where-Object { $_.CommandLine -like "*dist/index.js run*" }
     foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force }
     Write-Output "stopped $(@($procs).Count) agent process(es)"
     exit 0
 }
 
-# Kill any previous instance (single agent per machine).
+# Kill any previous instance (single agent per machine). The command line is
+# relative ("node dist/index.js run"), so match on that exact suffix.
 $existing = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
-    Where-Object { $_.CommandLine -like "*orbit-v4\desktop\dist\index.js run*" }
+    Where-Object { $_.CommandLine -like "*dist/index.js run*" }
 foreach ($p in $existing) { Stop-Process -Id $p.ProcessId -Force }
+if (@($existing).Count -gt 0) { Write-Output "stopped $(@($existing).Count) stale agent process(es)" }
 
 $out = Join-Path $env:TEMP "orbit-agent.log"
 $err = Join-Path $env:TEMP "orbit-agent.err"

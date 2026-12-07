@@ -13,6 +13,8 @@ import {
   execReadFile,
   execWriteDraft,
   execDeletePath,
+  snapshotDir,
+  diffSnapshots,
   type ExecContext,
 } from "../src/executor.js";
 
@@ -198,5 +200,130 @@ describe("executeAction dispatch", () => {
   it("never throws — errors come back as ok:false results", async () => {
     const r = await executeAction("read_file", { path: 12345 as unknown as string }, ctx);
     expect(r.ok).toBe(false);
+  });
+});
+
+describe("snapshotDir / diffSnapshots (changed-files evidence)", () => {
+  it("detects added, modified and deleted files; skips .git/node_modules", async () => {
+    const before = await snapshotDir(root);
+    expect(before.has("hello.txt")).toBe(true);
+    expect([...before.keys()].some((k) => k.includes("node_modules") || k.includes(".git"))).toBe(false);
+
+    fs.writeFileSync(path.join(root, "hello.txt"), "changed content here"); // modified
+    fs.writeFileSync(path.join(root, "brand-new.txt"), "new"); // added
+    fs.unlinkSync(path.join(root, "sub", "inner.md")); // deleted
+    fs.mkdirSync(path.join(root, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(root, "node_modules", "junk.js"), "ignored");
+
+    const after = await snapshotDir(root);
+    const diff = diffSnapshots(before, after);
+    expect(diff.modified).toContain("hello.txt");
+    expect(diff.added).toContain("brand-new.txt");
+    expect(diff.deleted).toContain("sub/inner.md");
+    expect([...diff.added, ...diff.modified, ...diff.deleted].some((k) => k.includes("node_modules"))).toBe(false);
+
+    // restore for later tests
+    fs.writeFileSync(path.join(root, "sub", "inner.md"), "# inner");
+    fs.rmSync(path.join(root, "brand-new.txt"));
+    fs.rmSync(path.join(root, "node_modules"), { recursive: true, force: true });
+    fs.writeFileSync(path.join(root, "hello.txt"), "hello world");
+  });
+});
+
+describe("agent_task", () => {
+  const agentCtx = (agent?: ExecContext["agent"]): ExecContext => ({
+    root,
+    apps: new Map(),
+    scripts: new Map(),
+    agent,
+    agentTimeoutMs: 5_000,
+  });
+
+  it("refuses when no agent runner is configured", async () => {
+    const r = await executeAction("agent_task", { prompt: "x" }, agentCtx());
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("not configured");
+  });
+
+  it("refuses an empty prompt", async () => {
+    const r = await executeAction("agent_task", { prompt: "   " }, agentCtx(async () => ({
+      ok: true, session_id: "s", summary: "x", verification: "v", steps: 1, ms: 1,
+    })));
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("prompt required");
+  });
+
+  it("refuses a cwd that escapes the workspace root", async () => {
+    const r = await executeAction("agent_task", { prompt: "x", cwd: "../escape" }, agentCtx(async () => ({
+      ok: true, session_id: "s", summary: "x", verification: "v", steps: 1, ms: 1,
+    })));
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("outside workspace");
+  });
+
+  it("runs the agent in the workspace and reports observed changed files", async () => {
+    const fakeAgent = async (opts: { cwd: string }) => {
+      // Simulate the agent doing real work inside its cwd.
+      fs.writeFileSync(path.join(opts.cwd, "agent-made.txt"), "made by agent");
+      return {
+        ok: true,
+        session_id: "ses_fake1",
+        summary: "Created agent-made.txt",
+        verification: "read back the file — PASS",
+        steps: 2,
+        ms: 42,
+      };
+    };
+    const r = await executeAction("agent_task", { prompt: "make a file", cwd: "." }, agentCtx(fakeAgent));
+    expect(r.ok).toBe(true);
+    expect(r.session_id).toBe("ses_fake1");
+    expect(r.verification).toBe("read back the file — PASS");
+    expect(r.changed_files).toContain("agent-made.txt"); // root-relative evidence
+    expect(fs.existsSync(path.join(root, "agent-made.txt"))).toBe(true);
+    fs.rmSync(path.join(root, "agent-made.txt"));
+  });
+
+  it("confines the agent to a sub-cwd but reports root-relative paths", async () => {
+    const fakeAgent = async (opts: { cwd: string }) => {
+      expect(opts.cwd).toBe(path.join(root, "sub"));
+      fs.writeFileSync(path.join(opts.cwd, "inner-new.md"), "x");
+      return { ok: true, session_id: "s2", summary: "wrote", verification: "PASS", steps: 1, ms: 1 };
+    };
+    const r = await executeAction("agent_task", { prompt: "x", cwd: "sub" }, agentCtx(fakeAgent));
+    expect(r.ok).toBe(true);
+    expect(r.changed_files).toContain("sub/inner-new.md");
+    fs.rmSync(path.join(root, "sub", "inner-new.md"));
+  });
+
+  it("propagates a failed run as ok:false (server marks FAILED)", async () => {
+    const r = await executeAction(
+      "agent_task",
+      { prompt: "x" },
+      agentCtx(async () => ({
+        ok: false,
+        error: "agent timed out after 5s",
+        session_id: "ses_t",
+        summary: "",
+        verification: "",
+        steps: 0,
+        ms: 5000,
+        timed_out: true,
+      })),
+    );
+    expect(r.ok).toBe(false);
+    expect(r.error).toContain("timed out");
+    expect(r.session_id).toBe("ses_t"); // still attributable for audit
+  });
+
+  it("passes through a run with no verification (server refuses COMPLETED)", async () => {
+    const r = await executeAction(
+      "agent_task",
+      { prompt: "x" },
+      agentCtx(async () => ({
+        ok: true, session_id: "s3", summary: "done, trust me", verification: "", steps: 1, ms: 1,
+      })),
+    );
+    expect(r.ok).toBe(true);
+    expect(r.verification).toBe(""); // evidence present; verification absent → verify fails server-side
   });
 });

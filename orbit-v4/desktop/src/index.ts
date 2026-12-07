@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { executeAction, type ExecContext } from "./executor.js";
+import { runOpencode } from "./opencode.js";
 
 interface DeviceConfig {
   server: string;
@@ -19,6 +20,7 @@ interface DeviceConfig {
   apps: Record<string, string>;
   scripts: Record<string, { cmd: string; args: string[] }>;
   channels?: Record<string, string>;
+  agent?: { bin?: string; timeout_s?: number };
 }
 
 const CONFIG_DIR = path.join(os.homedir(), ".orbit");
@@ -79,6 +81,8 @@ async function pair(): Promise<void> {
       "disk-usage": { cmd: "powershell.exe", args: ["-NoProfile", "-Command", "Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free,Used | Format-Table -AutoSize | Out-String"] },
     },
     channels: {},
+    // Coding-agent adapter (Phase 3): `opencode` from PATH, hard30-min cap.
+    agent: { bin: "opencode", timeout_s: 1800 },
   };
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
@@ -102,11 +106,13 @@ async function complete(cfg: DeviceConfig, taskId: string, result: unknown): Pro
 
 async function runLoop(): Promise<void> {
   const cfg = loadConfig();
-  const ctx: ExecContext & { channels?: Map<string, string> } = {
+  const ctx: ExecContext = {
     root: cfg.root,
     apps: new Map(Object.entries(cfg.apps)),
     scripts: new Map(Object.entries(cfg.scripts)),
     channels: new Map(Object.entries(cfg.channels ?? {})),
+    agent: (opts) => runOpencode({ ...opts, bin: cfg.agent?.bin ?? "opencode" }),
+    agentTimeoutMs: (cfg.agent?.timeout_s ?? 1800) * 1000,
   };
   console.log(`Agent ${cfg.device_id} → ${cfg.server} (root: ${cfg.root})`);
   let backoffMs = 2_000;
@@ -134,9 +140,26 @@ async function runLoop(): Promise<void> {
       }
       for (const task of data.tasks ?? []) {
         console.log(`[task] ${task.id} ${task.action} ${JSON.stringify(task.params).slice(0, 120)}`);
-        const result = await executeAction(task.action, task.params, ctx);
-        console.log(`[task] ${task.id} → ${result.ok ? "ok" : `failed: ${result.error}`}`);
-        await complete(cfg, task.id, result);
+        // Heartbeat while executing: long runs (agent tasks) must not look
+        // like a dead claim to stale-claim recovery.
+        const hb = setInterval(() => {
+          void fetch(`${cfg.server}/device/heartbeat`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${cfg.token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ task_id: task.id }),
+            signal: AbortSignal.timeout(5_000),
+          }).catch(() => {});
+        }, 30_000);
+        try {
+          const result = await executeAction(task.action, task.params, ctx);
+          console.log(`[task] ${task.id} → ${result.ok ? "ok" : `failed: ${result.error}`}`);
+          await complete(cfg, task.id, result);
+        } finally {
+          clearInterval(hb);
+        }
       }
       backoffMs = 2_000;
       await sleep(data.tasks?.length ? 500 : 4_000);

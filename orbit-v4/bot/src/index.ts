@@ -228,6 +228,11 @@ Desktop device tasks (your laptop, via the task ledger):
 - READ/PREPARE/EXECUTE tasks run without approval (audited, cancellable).
   SENSITIVE tasks are queued for explicit approval — tell the user you've
   requested approval and what exactly is pending; never imply it is running.
+- For coding/build work ("build X in dir Y", "fix this file", "create a
+  script"), request agent_task with a precise prompt and a workspace-relative
+  cwd. It is SENSITIVE: approval first, then the agent runs. The result
+  reports session id, changed files, and the agent's verification — relay
+  those honestly; a run without a verification report is reported FAILED.
 - After requesting, give the task id. The user checks progress with /tasks.
   Only the ledger reports COMPLETED — you never claim a task succeeded.
 - If a task fails, relay the ledger's error honestly. Do not retry
@@ -3557,6 +3562,26 @@ export default {
           params: JSON.parse(t.params_json) as Record<string, unknown>,
         })),
       });
+    }
+
+    // POST /device/heartbeat { task_id } → refresh claimed_at for a RUNNING
+    // task this device owns. Long executions (agent runs) ping every ~30s so
+    // stale-claim recovery never requeues work that is still alive; a dead
+    // device stops pinging and its claim is recovered as before.
+    if (request.method === "POST" && url.pathname === "/device/heartbeat") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+      let taskId = "";
+      try {
+        taskId = String(((await request.json()) as { task_id?: unknown }).task_id ?? "");
+      } catch {
+        return jsonRes({ ok: false, error: "body must be JSON" }, 400);
+      }
+      const updated = await env.DB
+        .prepare("UPDATE tasks SET claimed_at = ?, updated_at = ? WHERE id = ? AND status = 'RUNNING' AND device_id = ? RETURNING id")
+        .bind(new Date().toISOString(), new Date().toISOString(), taskId, device.id)
+        .first<{ id: string }>();
+      return jsonRes(updated ? { ok: true, task_id: taskId } : { ok: false, error: "not a running task of this device" });
     }
 
     // POST /device/complete { task_id, result } → VERIFYING → verified → COMPLETED/FAILED
