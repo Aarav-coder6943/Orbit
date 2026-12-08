@@ -1,0 +1,21 @@
+# ORBIT E2E canary — dispatched by ORBIT Core via /auto gh orbit-e2e.yml.
+# workflow_dispatch only (no push/PR triggers): it costs Actions minutes
+# solely when ORBIT or a human dispatches it explicitly.
+name: orbit-e2e-canary
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Free-text note echoed into the job log"
+        required: false
+        default: ""
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report
+        run: |
+          echo "ORBIT canary run"
+          echo "note: ${{ inputs.note }}"
+          echo "ref: ${{ github.ref }} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "ORBIT-CANARY-OK"

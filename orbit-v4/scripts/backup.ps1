@@ -40,7 +40,7 @@ try {
                 "memory", "decisions", "plans", "plan_items",
                 "milestones", "followups", "voice_notes",
                 "devices", "tasks", "approvals", "audit_log",
-                "monitors", "watch_runs")
+                "monitors", "watch_runs", "automation_runs")
     $d1Dir = Join-Path $oneDriveBackup "d1"
     New-Item -ItemType Directory -Force -Path $d1Dir | Out-Null
     foreach ($t in $tables) {

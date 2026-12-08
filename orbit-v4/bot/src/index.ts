@@ -93,6 +93,7 @@ import {
 } from "./device";
 import {
   runMonitorCheck,
+  fetchGuarded,
   parseWatchCommand,
   formatWatchAlert,
   formatWatchList,
@@ -104,6 +105,30 @@ import {
   type CheckOutcome,
   type WatchListRow,
 } from "./watchtower";
+import {
+  AUTO_TIMEOUT_MS,
+  buildWorkflowDispatch,
+  buildRepositoryDispatch,
+  buildWorkflowsListUrl,
+  buildRunStatusUrl,
+  buildRunSearchUrl,
+  withToken,
+  mapGithubRun,
+  runTimedOut,
+  buildN8nUrl,
+  buildN8nBody,
+  n8nHeaders,
+  mapCallbackStatus,
+  parseAutoCommand,
+  formatAutoHelp,
+  formatAutoDispatched,
+  formatAutoRuns,
+  formatAutoDetail,
+  type AutomationRun,
+  type AutoKind,
+  type AutoStatus,
+  type AutoListRow,
+} from "./automation";
 
 export interface Env {
   DB: D1Database;
@@ -116,6 +141,13 @@ export interface Env {
   MODEL_PRIMARY: string;
   MODEL_FALLBACK: string;
   LLM_DAILY_LIMIT?: string;       // hard ceiling on OpenRouter calls/day (T10)
+  // Phase 5 — automation (GitHub Actions + n8n). All optional: the Worker
+  // works without them and reports "not configured" per integration.
+  GITHUB_TOKEN?: string;          // repo-scoped token (Actions dispatch)
+  GH_REPO?: string;               // target repo, default Aarav-coder6943/Orbit
+  N8N_WEBHOOK_BASE?: string;      // https://<n8n-host> (no trailing slash)
+  N8N_WEBHOOK_TOKEN?: string;     // shared header token (x-orbit-token)
+  N8N_CALLBACK_TOKEN?: string;    // callback endpoint auth (x-orbit-callback-token)
 }
 
 interface TelegramUpdate {
@@ -250,6 +282,15 @@ Desktop device tasks (your laptop, via the task ledger):
   Only the ledger reports COMPLETED — you never claim a task succeeded.
 - If a task fails, relay the ledger's error honestly. Do not retry
   SENSITIVE tasks after a denial.
+
+Automation (GitHub Actions + n8n):
+- To trigger a workflow or n8n webhook, give the exact command:
+  /auto gh <workflow.yml> [ref] [key=value…] · /auto gh list ·
+  /auto n8n <webhook-path> [json] · /auto runs · /auto run <run-id>.
+- Execution records are the source of truth — a run is COMPLETED only after
+  the external system confirms it; never describe a dispatch as a success.
+- Do not poll repeatedly; /auto run <id> refreshes on demand and the
+  sweep notifies automatically when a run finishes.
 
 Watchtower (external monitoring):
 - To watch a webpage, GitHub repo or product price, give the user the
@@ -1703,6 +1744,209 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  // ---------- Automation commands (ORBIT 4.0 Phase 5) — deterministic ----------
+
+  if (trimmed === "/auto" || trimmed.startsWith("/auto ")) {
+    const cmd = parseAutoCommand(trimmed);
+    const now = Date.now();
+
+    if (cmd.cmd === "help") {
+      await sendText(env, chatId, formatAutoHelp());
+      return;
+    }
+
+    if (cmd.cmd === "runs") {
+      const rows = await env.DB
+        .prepare(
+          "SELECT id, kind, target, status, conclusion, dispatched_at FROM automation_runs ORDER BY dispatched_at DESC LIMIT 10",
+        )
+        .all<AutoListRow>();
+      await sendText(env, chatId, formatAutoRuns(rows.results ?? [], now));
+      return;
+    }
+
+    if (cmd.cmd === "gh_list") {
+      if (!env.GITHUB_TOKEN) {
+        await sendText(env, chatId, "GitHub not configured — set the GITHUB_TOKEN secret (repo-scoped, Actions read/write).");
+        return;
+      }
+      try {
+        const res = await githubFetch(env, buildWorkflowsListUrl(ghRepo(env)));
+        const body = (await res.json()) as { workflows?: Array<{ path: string; state: string; name: string }> };
+        const active = (body.workflows ?? []).filter((w) => w.state === "active" && /^[\w.-]+\.ya?ml$/.test(w.path)).slice(0, 15);
+        if (!active.length) {
+          await sendText(env, chatId, `No active workflows in ${ghRepo(env)} — add one with an on: workflow_dispatch trigger.`);
+          return;
+        }
+        const lines = active.map((w) => `  ${w.path} — ${w.name}`);
+        await sendText(
+          env,
+          chatId,
+          `Workflows in ${ghRepo(env)}:\n${lines.join("\n")}\n\nDispatch: /auto gh <file> [ref] [key=value…]`,
+        );
+      } catch (e) {
+        await sendText(env, chatId, `GitHub list failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return;
+    }
+
+    if (cmd.cmd === "gh" || cmd.cmd === "gh_event") {
+      if (!env.GITHUB_TOKEN) {
+        await sendText(env, chatId, "GitHub not configured — set the GITHUB_TOKEN secret (repo-scoped, Actions read/write).");
+        return;
+      }
+      const kind: AutoKind = cmd.cmd === "gh" ? "github" : "github_event";
+      const target = cmd.cmd === "gh" ? cmd.file : cmd.event;
+      // Idempotency/anti-spam: one open run per target.
+      const inflight = await env.DB
+        .prepare("SELECT id FROM automation_runs WHERE kind = ? AND target = ? AND status IN ('DISPATCHED','RUNNING') LIMIT 1")
+        .bind(kind, target)
+        .first<{ id: string }>();
+      if (inflight) {
+        await sendText(env, chatId, `${target} already has an open run — ${inflight.id}. See /auto runs.`);
+        return;
+      }
+
+      const id = await nextId(env.DB, "auto-run");
+      const req = cmd.cmd === "gh"
+        ? buildWorkflowDispatch(ghRepo(env), cmd.file, cmd.ref, cmd.inputs)
+        : buildRepositoryDispatch(ghRepo(env), cmd.event, cmd.payload);
+      const requestJson = JSON.stringify(cmd.cmd === "gh" ? { ref: cmd.ref, inputs: cmd.inputs } : { event_type: cmd.event, client_payload: cmd.payload });
+      const run = await insertAutoRun(env, {
+        id,
+        kind,
+        target,
+        status: "DISPATCHED",
+        request_json: requestJson,
+        chat_id: chatId,
+        requested_by: `telegram:${userId}`,
+        dispatched_at: new Date().toISOString(),
+        detail: "dispatch request sent",
+      });
+
+      try {
+        const res = await githubFetch(env, req.url, req.init);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`); // githubFetch already read the reason
+        await sendText(env, chatId, formatAutoDispatched(run));
+        await audit(env, `telegram:${userId}`, "auto_dispatched", undefined, id, `${kind} ${target}`);
+      } catch (e) {
+        await finishAutoRun(env, run, "FAILED", "dispatch_error", `dispatch rejected: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return;
+    }
+
+    if (cmd.cmd === "n8n") {
+      if (!env.N8N_WEBHOOK_BASE || !env.N8N_WEBHOOK_TOKEN) {
+        await sendText(
+          env,
+          chatId,
+          "n8n not configured — set secrets N8N_WEBHOOK_BASE (https://your-n8n-host) and N8N_WEBHOOK_TOKEN (header token the workflow expects).",
+        );
+        return;
+      }
+      const inflight = await env.DB
+        .prepare("SELECT id FROM automation_runs WHERE kind = 'n8n' AND target = ? AND status IN ('DISPATCHED','RUNNING') LIMIT 1")
+        .bind(cmd.path)
+        .first<{ id: string }>();
+      if (inflight) {
+        await sendText(env, chatId, `webhook ${cmd.path} already has an open run — ${inflight.id}. See /auto runs.`);
+        return;
+      }
+
+      const id = await nextId(env.DB, "auto-run");
+      const body = buildN8nBody(id, cmd.payload);
+      const run = await insertAutoRun(env, {
+        id,
+        kind: "n8n",
+        target: cmd.path,
+        status: "DISPATCHED",
+        request_json: body,
+        chat_id: chatId,
+        requested_by: `telegram:${userId}`,
+        dispatched_at: new Date().toISOString(),
+        detail: "awaiting n8n callback",
+      });
+
+      try {
+        const { res } = await fetchGuarded(
+          buildN8nUrl(env.N8N_WEBHOOK_BASE, cmd.path),
+          WATCH_DEPS,
+          { method: "POST", headers: n8nHeaders(env.N8N_WEBHOOK_TOKEN, id), body, signal: AbortSignal.timeout(20_000) },
+        );
+        const text = await res.text();
+        // Redact the shared token before anything from the response is stored.
+        const clean = text.split(env.N8N_WEBHOOK_TOKEN).join("***").slice(0, 200);
+        if (!res.ok) {
+          await finishAutoRun(env, run, "FAILED", `http_${res.status}`, `webhook rejected: ${clean}`);
+          return;
+        }
+        // If the receiver echoes the request (httpbin-style), summarize the
+        // wire contract instead of storing a blind slice of JSON.
+        let summary = clean;
+        try {
+          const echoed = JSON.parse(text) as { headers?: Record<string, string>; data?: string };
+          if (echoed.headers) {
+            const lower = new Map(Object.entries(echoed.headers).map(([k, v]) => [k.toLowerCase(), v]));
+            summary =
+              `auth header ${lower.has("x-orbit-token") ? "present" : "MISSING"}, ` +
+              `run header ${lower.get("x-orbit-run") ?? "MISSING"}, ` +
+              `body carries run id: ${typeof echoed.data === "string" && echoed.data.includes(id)}`;
+          }
+        } catch { /* non-JSON response (e.g. real n8n) → keep the slice */ }
+        await env.DB
+          .prepare("UPDATE automation_runs SET detail = ?, updated_at = ? WHERE id = ?")
+          .bind(`webhook accepted (HTTP ${res.status}): ${summary}`, new Date().toISOString(), id)
+          .run();
+        await sendText(env, chatId, formatAutoDispatched(run));
+        await audit(env, `telegram:${userId}`, "auto_dispatched", undefined, id, `n8n ${cmd.path}`);
+      } catch (e) {
+        await finishAutoRun(env, run, "FAILED", "dispatch_error", `trigger failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return;
+    }
+
+    if (cmd.cmd === "detail") {
+      const run = await env.DB
+        .prepare(
+          "SELECT id, kind, target, external_id, status, conclusion, request_json, detail, chat_id, requested_by, dispatched_at, finished_at, updated_at FROM automation_runs WHERE id = ?",
+        )
+        .bind(cmd.id)
+        .first<AutoRunRow>();
+      if (!run) {
+        await sendText(env, chatId, `No run ${cmd.id} — see /auto runs.`);
+        return;
+      }
+      let live: string | undefined;
+      if ((run.status === "DISPATCHED" || run.status === "RUNNING") && run.kind !== "n8n") {
+        try {
+          const r = await refreshGithubRun(env, run, now);
+          live = r.line;
+          console.log(`auto-refresh ${cmd.id}: finished=${r.finished} line=${r.line}`);
+          if (r.finished) return; // terminal transition → finishAutoRun already notified
+        } catch (e) {
+          live = `refresh failed: ${e instanceof Error ? e.message : String(e)}`;
+          console.log(`auto-refresh ${cmd.id} FAILED: ${live}`);
+        }
+      } else if (run.status === "DISPATCHED" && run.kind === "n8n") {
+        live = runTimedOut(run.dispatched_at, now)
+          ? "past the 6h confirmation window — will be failed on the next sweep"
+          : "awaiting n8n callback";
+      }
+      const fresh = await env.DB
+        .prepare(
+          "SELECT id, kind, target, external_id, status, conclusion, request_json, detail, chat_id, requested_by, dispatched_at, finished_at, updated_at FROM automation_runs WHERE id = ?",
+        )
+        .bind(cmd.id)
+        .first<AutoRunRow>();
+      await sendText(env, chatId, formatAutoDetail(fresh ?? run, now, live));
+      return;
+    }
+
+    // cmd.cmd === "error"
+    await sendText(env, chatId, cmd.error);
+    return;
+  }
+
   await pushMessage(env.DB, chatId, "user", trimmed);
   const history = await loadHistory(env.DB, chatId);
 
@@ -2503,6 +2747,171 @@ async function handleWatchSweep(env: Env): Promise<string> {
     }
   }
   return `sweep: ${checked} checked, ${alerted} alerted, ${errors} error(s) of ${rows.results?.length ?? 0} active`;
+}
+
+// ---------- Automation engine (ORBIT 4.0 Phase 5) ----------
+
+const DEFAULT_GH_REPO = "Aarav-coder6943/Orbit";
+const GH_TIMEOUT_MS = 20_000;
+
+interface AutoRunRow {
+  id: string;
+  kind: AutoKind;
+  target: string;
+  external_id: string | null;
+  status: AutoStatus;
+  conclusion: string | null;
+  request_json: string;
+  detail: string | null;
+  chat_id: number;
+  requested_by: string;
+  dispatched_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+function ghRepo(env: Env): string {
+  return env.GH_REPO?.trim() || DEFAULT_GH_REPO;
+}
+
+/** GitHub API call with the Worker's token; throws on non-2xx with the reason.
+ * Default headers live HERE (not in the URL builders): GitHub rejects
+ * requests without a User-Agent with a plain-text 403 (verified live). */
+async function githubFetch(env: Env, url: string, init: RequestInit = {}): Promise<Response> {
+  if (!env.GITHUB_TOKEN) throw new Error("GitHub not configured (secret GITHUB_TOKEN missing)");
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "orbit-automation",
+    "x-github-api-version": "2022-11-28",
+    ...((init.headers as Record<string, string>) ?? {}),
+  };
+  const withAuth = withToken({ ...init, headers }, env.GITHUB_TOKEN);
+  const res = await fetch(url, { ...withAuth, signal: AbortSignal.timeout(GH_TIMEOUT_MS) });
+  if (!res.ok) {
+    let reason = `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { message?: string };
+      if (body.message) reason = `${res.status}: ${body.message.slice(0, 160)}`;
+    } catch { /* keep status */ }
+    throw new Error(reason);
+  }
+  return res;
+}
+
+async function insertAutoRun(
+  env: Env,
+  row: Omit<AutoRunRow, "external_id" | "conclusion" | "detail" | "finished_at" | "updated_at"> & { detail?: string },
+): Promise<AutoRunRow> {
+  const iso = new Date().toISOString();
+  await env.DB
+    .prepare(
+      "INSERT INTO automation_runs (id, kind, target, status, request_json, detail, chat_id, requested_by, dispatched_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(row.id, row.kind, row.target, row.status, row.request_json, row.detail ?? null, row.chat_id, row.requested_by, row.dispatched_at, iso)
+    .run();
+  return { ...row, external_id: null, conclusion: null, detail: row.detail ?? null, finished_at: null, updated_at: iso };
+}
+
+/**
+ * The ONLY transition into a terminal state: guarded UPDATE (idempotent —
+ * a race can't double-finish), then one Telegram notification + audit.
+ * Returns true when this call performed the transition.
+ */
+async function finishAutoRun(
+  env: Env,
+  run: { id: string; chat_id: number; kind: AutoKind; target: string },
+  status: AutoStatus,
+  conclusion: string | null,
+  detail: string,
+): Promise<boolean> {
+  const iso = new Date().toISOString();
+  const res = await env.DB
+    .prepare(
+      "UPDATE automation_runs SET status = ?, conclusion = ?, detail = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('DISPATCHED','RUNNING')",
+    )
+    .bind(status, conclusion, detail, iso, iso, run.id)
+    .run();
+  if (res.meta.changes === 0) return false; // already terminal — never notify twice
+
+  const icon = status === "COMPLETED" ? "✅" : "❌";
+  const label = run.kind === "n8n" ? `n8n /webhook/${run.target}` : run.kind === "github_event" ? `repository_dispatch ${run.target}` : `workflow ${run.target}`;
+  await sendText(env, run.chat_id, `${icon} ${run.id} — ${status}\n${label}\n${detail}\n\n/auto run ${run.id}`);
+  await audit(env, "system:automation", `auto_${status.toLowerCase()}`, undefined, run.id, detail.slice(0, 300));
+  return true;
+}
+
+/** Resolve the GitHub run id after a dispatch (best effort, newest match). */
+async function resolveGithubRunId(env: Env, run: AutoRunRow): Promise<string | null> {
+  const event = run.kind === "github" ? "workflow_dispatch" : "repository_dispatch";
+  const url = buildRunSearchUrl(ghRepo(env), event, run.dispatched_at);
+  const res = await githubFetch(env, url);
+  const body = (await res.json()) as { workflow_runs?: Array<{ id: number }> };
+  const id = body.workflow_runs?.[0]?.id;
+  console.log(`auto-resolve ${run.id}: url=${url} count=${body.workflow_runs?.length ?? -1} id=${id ?? "none"}`);
+  if (!id) return null;
+  await env.DB
+    .prepare("UPDATE automation_runs SET external_id = ?, updated_at = ? WHERE id = ? AND external_id IS NULL")
+    .bind(String(id), new Date().toISOString(), run.id)
+    .run();
+  return String(id);
+}
+
+/**
+ * Poll one open GitHub run: resolve external id if needed, fetch status,
+ * transition on terminal conclusions. Returns a human-readable line.
+ */
+async function refreshGithubRun(env: Env, run: AutoRunRow, now: number): Promise<{ line: string; finished: boolean }> {
+  if (runTimedOut(run.dispatched_at, now)) {
+    await finishAutoRun(env, run, "FAILED", "timeout", `no confirmation from GitHub within ${AUTO_TIMEOUT_MS / 3600_000}h`);
+    return { line: "timed out — no confirmation from GitHub", finished: true };
+  }
+  let externalId = run.external_id;
+  if (!externalId) {
+    externalId = await resolveGithubRunId(env, run);
+    if (!externalId) return { line: "dispatch accepted; GitHub has not created the run yet", finished: false };
+  }
+  const res = await githubFetch(env, buildRunStatusUrl(ghRepo(env), externalId));
+  const ghRun = (await res.json()) as Record<string, unknown>;
+  const mapped = mapGithubRun(ghRun);
+  if (mapped.status === "COMPLETED" || mapped.status === "FAILED") {
+    const finished = await finishAutoRun(env, run, mapped.status, mapped.conclusion, mapped.detail);
+    return { line: mapped.detail, finished };
+  }
+  const iso = new Date().toISOString();
+  await env.DB
+    .prepare("UPDATE automation_runs SET status = ?, detail = ?, updated_at = ? WHERE id = ? AND status IN ('DISPATCHED','RUNNING')")
+    .bind(mapped.status, mapped.detail, iso, run.id)
+    .run();
+  return { line: mapped.detail, finished: false };
+}
+
+/** Cron sweep: keep open runs moving; notify exactly once per terminal state. */
+async function handleAutoSweep(env: Env): Promise<string> {
+  const now = Date.now();
+  const rows = await env.DB
+    .prepare(
+      "SELECT id, kind, target, external_id, status, conclusion, request_json, detail, chat_id, requested_by, dispatched_at, finished_at, updated_at FROM automation_runs WHERE status IN ('DISPATCHED','RUNNING') ORDER BY dispatched_at ASC LIMIT 20",
+    )
+    .all<AutoRunRow>();
+  let finished = 0;
+  let errors = 0;
+  for (const run of rows.results ?? []) {
+    try {
+      if (run.kind === "n8n") {
+        // n8n completion arrives via callback; only the timeout applies here.
+        if (runTimedOut(run.dispatched_at, now)) {
+          if (await finishAutoRun(env, run, "FAILED", "timeout", `no n8n callback within ${AUTO_TIMEOUT_MS / 3600_000}h`)) finished++;
+        }
+        continue;
+      }
+      const res = await refreshGithubRun(env, run, now);
+      if (res.finished) finished++;
+    } catch (e) {
+      errors++;
+      console.log(`auto ${run.id} sweep error: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return `${rows.results?.length ?? 0} open, ${finished} finished, ${errors} error(s)`;
 }
 
 // ---------- Daily briefing (cron) ----------
@@ -3816,12 +4225,14 @@ export default {
         const estop = await getEstop(env);
         const monitors = await env.DB.prepare("SELECT COUNT(*) AS n FROM monitors WHERE status = 'active'").first<{ n: number }>();
         const tasks = await env.DB.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('QUEUED','RUNNING','WAITING_FOR_DEVICE','WAITING_FOR_APPROVAL')").first<{ n: number }>();
+        const autoRuns = await env.DB.prepare("SELECT COUNT(*) AS n FROM automation_runs WHERE status IN ('DISPATCHED','RUNNING')").first<{ n: number }>();
         const lastVoice = await env.DB.prepare("SELECT created_at FROM voice_notes ORDER BY created_at DESC LIMIT 1").first<{ created_at: string }>();
         return json({
           ok: true,
           time: new Date().toISOString(),
           watchtower_last_run: lastRun?.value ?? null,
           monitors_active: monitors?.n ?? 0,
+          auto_runs_open: autoRuns?.n ?? 0,
           tasks_open: tasks?.n ?? 0,
           last_voice_note: lastVoice?.created_at ?? null,
           estop: estop.active,
@@ -3829,6 +4240,38 @@ export default {
       } catch (e) {
         return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
       }
+    }
+
+    // ---------- Automation (ORBIT 4.0 Phase 5) ----------
+
+    // n8n result callback: the n8n workflow POSTs {run_id, status, detail}
+    // with header x-orbit-callback-token after it finishes. The token is the
+    // only credential — compare constant-time; runs transition exactly once.
+    if (request.method === "POST" && url.pathname === "/internal/n8n-callback") {
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (!env.N8N_CALLBACK_TOKEN) return json({ ok: false, error: "callback not configured" }, 503);
+      const provided = request.headers.get("x-orbit-callback-token") ?? "";
+      if (!provided || !hashEquals(provided, env.N8N_CALLBACK_TOKEN)) return json({ ok: false, error: "forbidden" }, 401);
+      let body: { run_id?: unknown; status?: unknown; detail?: unknown };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return json({ ok: false, error: "invalid JSON" }, 400);
+      }
+      const runId = typeof body.run_id === "string" ? body.run_id : "";
+      const statusRaw = typeof body.status === "string" ? body.status : "";
+      const mapped = mapCallbackStatus(statusRaw);
+      if (!runId || !mapped) return json({ ok: false, error: "run_id and a known status are required" }, 400);
+      const run = await env.DB
+        .prepare("SELECT id, kind, target, chat_id, status FROM automation_runs WHERE id = ? AND kind = 'n8n'")
+        .bind(runId)
+        .first<{ id: string; kind: AutoKind; target: string; chat_id: number; status: AutoStatus }>();
+      if (!run) return json({ ok: false, error: "unknown n8n run" }, 404);
+      const detail = typeof body.detail === "string" && body.detail ? body.detail.slice(0, 300) : mapped.detail;
+      const transitioned = await finishAutoRun(env, run, mapped.status, statusRaw.toLowerCase(), detail);
+      await audit(env, "system:n8n", "auto_callback", undefined, runId, `${statusRaw} → ${mapped.status}${transitioned ? "" : " (already terminal)"}`);
+      return json({ ok: true, transitioned });
     }
 
     // ---------- Device agent API (ORBIT 4.0 Phase 2) ----------
@@ -4101,7 +4544,12 @@ export default {
     if (cron === "*/15 * * * *") {
       // Watchtower sweep (5th cron slot, freed when legacy cronwatch was
       // removed): interval-aware monitor checks + dedup'd Telegram alerts.
-      ctx.waitUntil(handleWatchSweep(env).then((r) => console.log("watchtower:", r)));
+      // Same tick also keeps automation runs moving (Phase 5) — status
+      // polling, completion notifications, 6h no-confirmation timeouts.
+      ctx.waitUntil(
+        Promise.all([handleWatchSweep(env), handleAutoSweep(env)])
+          .then(([w, a]) => console.log(`watchtower: ${w} | automation: ${a}`)),
+      );
     } else if (cron === "30 14 * * *") {
       ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));
     } else if (cron === "30 0 * * *") {
