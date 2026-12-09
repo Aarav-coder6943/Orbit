@@ -13,14 +13,31 @@ function Log($msg) {
 
 try {
     # 1. Git commit (version history, rollback capability)
+    #    NOTE: this runs whenever the script runs (incl. the daily 21:00
+    #    task), so finish release commits BEFORE it - an "auto-backup"
+    #    commit can pre-empt half-done work (recover: git reset --soft <tag>).
     Set-Location $orbitRoot
+    # The pre-commit hook runs gitleaks, which winget installs into the
+    # WinGet Links dir - present in interactive shells but NOT in the
+    # registry PATH a scheduled task inherits. Add it, or every scheduled
+    # commit is silently rejected by the hook (and must not log success).
+    $wingetLinks = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links"
+    if (Test-Path $wingetLinks) { $env:PATH = "$wingetLinks;$env:PATH" }
     git add -A
-    $pending = git status --porcelain
-    if ($pending) {
-        git commit -m "auto-backup $(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Out-Null
-        Log "git: committed changes"
+    if ($LASTEXITCODE -ne 0) {
+        Log "git: add FAILED (exit $LASTEXITCODE)"
     } else {
-        Log "git: nothing to commit"
+        $pending = git status --porcelain
+        if ($pending) {
+            git commit -m "auto-backup $(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Log "git: committed changes"
+            } else {
+                Log "git: COMMIT FAILED (exit $LASTEXITCODE) - see pre-commit hook output"
+            }
+        } else {
+            Log "git: nothing to commit"
+        }
     }
 
     # 2. Mirror the store to OneDrive (off-machine backup via cloud sync)

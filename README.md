@@ -33,6 +33,9 @@ in `orbit-v4/` or later; nothing is added at the root.
 - **Phases:** 1 Voice → 2 Desktop Foundation → 3 Computer Execution →
   4 Watchtower → 5 Automation Ecosystem → 6 Voice-First Desktop
 - Each phase ships with tests, docs, a git tag, and a rollback plan.
+- **Report:** [`orbit-v4/docs/v4-report.md`](orbit-v4/docs/v4-report.md) —
+  full ORBIT 4.0 report (delivery, verification, security, gaps)
+- **Changelog:** [`orbit-v4/CHANGELOG.md`](orbit-v4/CHANGELOG.md)
 
 ## Conventions
 

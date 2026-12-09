@@ -20,8 +20,9 @@ result is spoken back:
 - **Mute / emergency stop** — `voice mute` (flag file checked by both the
   listener and the uploader) and `/estop` (propagated to voice state; dispatch
   still halts exactly as before).
-- **Zero new dependencies** — Windows SAPI for speech, PowerShell 5.1 for
-  audio, Node built-ins for everything else. $0 cost, fully offline TTS.
+- **Local speech** — Piper (neural TTS, one-time `voice/install-piper.ps1`)
+  speaks first; Windows SAPI is the built-in fallback. $0 cost, fully offline
+  TTS either way; PowerShell 5.1 for audio, Node built-ins for everything else.
 
 ## Architecture
 
@@ -36,7 +37,7 @@ POST /device/voice  (device bearer token, raw body)
       │  validate → dedup (device_voice) → whisper → handleMessage
       │  replies captured via AsyncLocalStorage; Telegram still receives them
       ▼
-{ transcript, reply, task_ids } ──▶ speak reply (SAPI, ≤250 chars)
+{ transcript, reply, task_ids } ──▶ speak reply (Piper→SAPI, ≤250 chars)
       │
       ▼
 existing /device/poll → execute → /device/complete → server verifies
@@ -93,15 +94,22 @@ speak verified result once (pending-voice-task set)
 node dist/index.js voice status                 # state + mute flag
 node dist/index.js voice mute | unmute
 node dist/index.js voice test [seconds]         # mic capture smoke test
-node dist/index.js voice say <text>             # speak through SAPI
+node dist/index.js voice say <text>             # speak (Piper, SAPI fallback)
 node dist/index.js voice submit <wav>           # standalone upload; speaks the reply
+```
+
+One-time TTS setup (optional — SAPI works without it, but Piper is the
+primary engine once installed):
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File voice\install-piper.ps1
 ```
 
 ## Design decisions & deviations from the assessment
 
 | Decision | Rationale |
 |---|---|
-| **TTS = Windows SAPI** (`voice/tts.ps1`), not Piper/MeloTTS | Zero-install, offline, $0 — Piper would add a runtime + model download. The `Speaker` surface is a single injected function, so Piper is a drop-in later if SAPI quality ever matters. |
+| **TTS = Piper first, SAPI fallback** (`voice/tts.ps1`) | The assessment asked for Piper first (MeloTTS fallback); MeloTTS is not actually available on Workers AI, and SAPI is the zero-install, always-present fallback. `install-piper.ps1` fetches the standalone binary + `en_US-lessac-medium` (~90 MB, $0, offline) into `%LOCALAPPDATA%\Orbit\piper`; auto mode falls back to SAPI on missing install, synthesis failure, or Devanagari text, and logs `voice: tts engine=…`. |
 | **Hotkey = `Ctrl+Alt+R`, not `Ctrl+Alt+Space`** | PowerToys on this machine holds Ctrl+Alt+Space (probe-verified); `Ctrl+Alt+R` ("record") verified free. `-Hotkey` param accepts any modifier+key combo. |
 | **Wake word deferred** | Spec marks it optional; a wake-word model is a new dependency and a permanent mic-on surface. PTT is the interaction; revisit only with a concrete need. |
 | **Energy gate added (`too_quiet`)** | Live E2E found whisper **hallucinating "Thank you." on digital silence**, which burned an LLM call and would have spoken a phantom reply. PCM peak < 0.005 now rejects before transcription (0.8 s, no AI calls). |
@@ -126,7 +134,7 @@ node dist/index.js voice submit <wav>           # standalone upload; speaks the 
 | Check | Result |
 |---|---|
 | `voice test 2` | `AUDIO … rate=16000 bytes=69698 secs=2.18` — mic capture works |
-| `voice say` / `voice submit` | SAPI spoke both the canned text and the live reply |
+| `voice say` / `voice submit` | speech spoken (SAPI at Phase 6 time; Piper after release hardening) |
 | `voice mute` / `unmute` / `status` | flag file honored; PS listener emits `MUTED`, subsystem drops recordings (unit-tested) |
 | `voice submit` benign WAV | real whisper → transcript → LLM reply returned + spoken (15 s) |
 | `voice submit` silence WAV | `failed: too_quiet` spoken guidance, exit 1 — fail closed |
@@ -140,8 +148,10 @@ node dist/index.js voice submit <wav>           # standalone upload; speaks the 
 | `/internal/status` | `device_voice_today` counts rows (3 → grows) |
 | Telegram regression | webhook `outcome: ok` under `wrangler tail` with `recordReply` hook active |
 | Audit | `voice_utterance` ×N, `voice_rejected` in `audit_log` |
+| TTS engine matrix (release) | auto → `ENGINE piper`; `-Engine sapi` → sapi; Piper dir hidden → auto-fallback sapi; Devanagari → sapi; whitespace → silent exit 0 |
+| Restart persistence (unit) | early result stashed → process restart → claim from `voice-state.json` → announced once; stash cleared on disk |
 
-Tests: **395 bot + 106 desktop = 501** green; typecheck clean in both packages.
+Tests: **395 bot + 107 desktop = 502** green; typecheck clean in both packages.
 
 ## Release plan
 
@@ -150,9 +160,11 @@ Tests: **395 bot + 106 desktop = 501** green; typecheck clean in both packages.
 2. `npx wrangler deploy` from `orbit-v4/bot`.
 3. Desktop: `cd desktop && npm run build`, then `.\start-agent.ps1`
    (restarts the agent; voice starts automatically inside `run`).
-4. Verify: `voice test` → `voice submit <wav>` → hold-key full loop →
+4. TTS: `powershell -File voice\install-piper.ps1` (one-time, optional —
+   SAPI is the fallback), then `voice say <text>` → expect `ENGINE piper`.
+5. Verify: `voice test` → `voice submit <wav>` → hold-key full loop →
    mute/unmute → `/estop on|off` → `/internal/status` → Telegram `/tasks`.
-5. Tag `v4-phase6`.
+6. Tag `v4-phase6` (release hardening later tagged `v4.0`).
 
 ## Rollback plan
 
@@ -170,8 +182,8 @@ Tests: **395 bot + 106 desktop = 501** green; typecheck clean in both packages.
 - Mic loopback E2E (speakers → mic) is inherently lossy: one run transcribed
   as Urdu; the pipeline itself handled it gracefully (reply noted the
   language, no task claimed). Deterministic tests use `voice submit`.
-- `voice state`'s `earlyResults` stash is in-memory: a restart between task
-  completion and the reply's arrival loses that one announcement (the task
-  itself is unaffected; the id may linger in `pending_voice_tasks`).
-- SAPI voice quality is basic; Piper remains the documented drop-in if
-  needed.
+- Hindi TTS: no Hindi voice is installed (SAPI default and the Piper English
+  voice are Latin-script); Devanagari replies fall back to SAPI with the
+  same pre-existing limitation.
+- The early-results stash is persisted (fixed at `v4.0`) but bounded to 50
+  entries; older unclaimed ids are dropped by design.

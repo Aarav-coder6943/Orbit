@@ -501,6 +501,34 @@ describe("VoiceSubsystem", () => {
     expect(h.spoken).toHaveLength(2);
   });
 
+  it("keeps an early result across a restart (stash persisted to the state file)", async () => {
+    // Task completes while the agent process is restarting (inside the
+    // ~15 s whisper+LLM window): the stash must survive on disk, or the
+    // verified result is never spoken.
+    h.sub.notifyTaskResult("orbit-task-0088", "Done — open_app completed.");
+    expect(h.spoken).toHaveLength(0); // not claimable yet
+    h.sub.stop();
+
+    const restarted = makeHarness({ statePath: h.statePath });
+    try {
+      restarted.nextOutcome = { kind: "reply", reply: "Queued.", taskIds: ["orbit-task-0088"], transcript: "open" };
+      fs.writeFileSync(restarted.wavPath, Buffer.from("RIFF"));
+      restarted.sub.handleLine(`AUDIO ${restarted.wavPath} secs=1.0`);
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(restarted.spoken).toEqual(["Queued."]);
+      restarted.tts[0].done();
+      expect(restarted.spoken).toEqual(["Queued.", "Done — open_app completed."]);
+      expect(restarted.sub.getState().pending_voice_tasks).toEqual([]);
+
+      // Cleared on disk too — a later restart must not re-announce.
+      const onDisk = JSON.parse(fs.readFileSync(h.statePath, "utf8"));
+      expect(onDisk.early_results).toEqual({});
+    } finally {
+      restarted.sub.stop();
+    }
+  });
+
   it("speaks guidance when the upload definitively fails", async () => {
     h.nextOutcome = { kind: "failed", reply: "I didn't hear anything — hold the key, speak, then release." };
     fs.writeFileSync(h.wavPath, Buffer.from("RIFF"));

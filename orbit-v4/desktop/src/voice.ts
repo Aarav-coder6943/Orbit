@@ -40,6 +40,9 @@ export interface VoiceState {
   hotkey: string;
   estop: boolean;
   pending_voice_tasks: string[]; // voice-created tasks awaiting a spoken result
+  /** taskId → summary: finished before the voice reply carrying its ids
+   *  arrived; persisted so a restart inside that window loses nothing. */
+  early_results: Record<string, string>;
   last_utterance: { id: string; transcript: string; reply: string; at: string } | null;
   last_error: string | null;
   updated_at: string;
@@ -235,12 +238,19 @@ function loadState(statePath: string, hotkey: string): VoiceState {
     hotkey,
     estop: false,
     pending_voice_tasks: [],
+    early_results: {},
     last_utterance: null,
     last_error: null,
     updated_at: new Date().toISOString(),
   };
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as Partial<VoiceState>;
+    const early =
+      parsed.early_results && typeof parsed.early_results === "object" && !Array.isArray(parsed.early_results)
+        ? Object.fromEntries(
+            Object.entries(parsed.early_results).filter((e): e is [string, string] => typeof e[1] === "string"),
+          )
+        : {};
     return {
       ...fresh,
       ...parsed,
@@ -248,6 +258,7 @@ function loadState(statePath: string, hotkey: string): VoiceState {
       pending_voice_tasks: Array.isArray(parsed.pending_voice_tasks)
         ? parsed.pending_voice_tasks.filter((x): x is string => typeof x === "string")
         : [],
+      early_results: early,
       last_utterance: parsed.last_utterance ?? null,
       last_error: parsed.last_error ?? null,
     };
@@ -271,6 +282,8 @@ export class VoiceSubsystem {
   ) {
     this.state = loadState(opts.statePath, opts.hotkey);
     this.pending = new Set(this.state.pending_voice_tasks);
+    // Newest 50 survive a restart (matches the in-memory cap).
+    this.earlyResults = new Map(Object.entries(this.state.early_results).slice(-50));
   }
 
   start(): void {
@@ -448,12 +461,13 @@ export class VoiceSubsystem {
         return;
       }
       // Bound memory: ordinary (Telegram) completions also land here and
-      // can never be claimed later;50 is far beyond any realistic burst.
+      // can never be claimed later; 50 is far beyond any realistic burst.
       if (this.earlyResults.size >= 50) {
         const oldest = this.earlyResults.keys().next().value;
         if (oldest !== undefined) this.earlyResults.delete(oldest);
       }
       this.earlyResults.set(taskId, summary);
+      this.persist(); // survive a restart inside the reply-arrival window
     } catch (e) {
       this.fail("task notification failed", e);
     }
@@ -471,12 +485,17 @@ export class VoiceSubsystem {
   }
 
   getState(): VoiceState {
-    return { ...this.state, pending_voice_tasks: [...this.pending] };
+    return {
+      ...this.state,
+      pending_voice_tasks: [...this.pending],
+      early_results: Object.fromEntries(this.earlyResults),
+    };
   }
 
   private persist(): void {
     try {
       this.state.pending_voice_tasks = [...this.pending];
+      this.state.early_results = Object.fromEntries(this.earlyResults);
       this.state.updated_at = new Date().toISOString();
       fs.mkdirSync(path.dirname(this.opts.statePath), { recursive: true });
       fs.writeFileSync(this.opts.statePath, JSON.stringify(this.state, null, 2));
@@ -563,12 +582,21 @@ export function createNodeVoiceDeps(opts: VoiceOptions, log: (m: string) => void
           "-TextBase64",
           Buffer.from(text, "utf8").toString("base64"),
         ],
-        { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] },
+        { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
       );
+      // tts.ps1 reports which engine it picked: "ENGINE piper" / "ENGINE sapi".
+      const rl = readline.createInterface({ input: child.stdout! });
+      rl.on("line", (line) => {
+        const m = /^ENGINE (\w+)$/.exec(line.trim());
+        if (m) log(`voice: tts engine=${m[1]}`);
+      });
       let settled = false;
       const finish = () => {
         if (settled) return;
         settled = true;
+        try {
+          rl.close();
+        } catch { /* stream already ended */ }
         onDone();
       };
       child.on("exit", finish);

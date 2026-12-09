@@ -115,5 +115,13 @@ The adapter appends a standing instruction to every prompt requiring a final
 ## Out of scope (later phases)
 
 Watchtower monitoring (Phase 4); n8n/GitHub automation (Phase 5);
-voice-first desktop (Phase 6); additional adapters (OpenMausBot after its
-repo audit, others behind the same interface).
+voice-first desktop (Phase 6); additional adapters behind the same interface.
+
+**OpenMausBot repo audit — completed 2026-12-09:** Apache-2.0,
+TypeScript/Electron; integration surfaces are a **stdio MCP server** and a
+**headless CLI** (`openmausbot run … --json`); approvals are deliberately
+*not* exposed via MCP (they stay in its UI); its driver-per-agent pattern
+(unknown driver degrades to "unavailable", never crashes) is worth copying.
+The adapter itself is deferred: the tool is not installed on this machine,
+so it cannot be end-to-end-tested — and untested features are not shipped.
+`AgentAdapter` accepts it without interface changes once it is installed.
