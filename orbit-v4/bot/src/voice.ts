@@ -17,7 +17,7 @@ export const MAX_VOICE_DURATION_SEC = 15 * 60; // 15 minutes
 export const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
 
 // Telegram voice notes are ogg/opus; uploaded audio varies by client.
-const ALLOWED_MIME = new Set([
+export const ALLOWED_MIME = new Set([
   "audio/ogg",
   "audio/opus",
   "audio/mpeg",

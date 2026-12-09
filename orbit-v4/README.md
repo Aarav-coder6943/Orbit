@@ -14,6 +14,7 @@ See `docs/assessment.md` for the architecture audit and roadmap,
 `docs/voice.md` for Phase 1 details, `docs/device.md` for Phase 2 details,
 `docs/agent.md` for Phase 3 details, `docs/watchtower.md` for Phase 4 details,
 `docs/automation.md` for Phase 5 details,
+`docs/voice-desktop.md` for Phase 6 details,
 `docs/v3-plan.md` for the v3 roadmap.
 
 | Phase | Scope | Status |
@@ -30,9 +31,9 @@ See `docs/assessment.md` for the architecture audit and roadmap,
 | 4.0-3 | Computer execution: AgentAdapter (OpenCode/OpenMausBot), controlled terminal | ✅ 2026-12-07 |
 | 4.0-4 | Watchtower: monitors, snapshots, change alerts | ✅ 2026-12-07 |
 | 4.0-5 | Automation ecosystem: n8n webhooks, GitHub Actions dispatch | ✅ 2026-12-08 |
-| 4.0-6 | Voice-first desktop: push-to-talk, wake word, TTS | ⏳ |
+| 4.0-6 | Voice-first desktop: push-to-talk, TTS, spoken verified results (wake word deferred) | ✅ 2026-12-09 |
 
-Run tests: `cd bot && npm test` (352 unit tests) and `cd desktop && npm test` (58 agent tests).
+Run tests: `cd bot && npm test` (395 unit tests) and `cd desktop && npm test` (106 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 Deploy: `cd bot && npx wrangler deploy` (from `orbit-v4/bot` — same Worker, same D1).

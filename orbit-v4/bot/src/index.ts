@@ -70,6 +70,14 @@ import {
   type VoiceFileRef,
 } from "./voice";
 import {
+  DEVICE_UTTERANCE_RE,
+  joinReplies,
+  parseStoredTaskIds,
+  recordReply,
+  validateDeviceUtterance,
+  withReplyCapture,
+} from "./device_voice";
+import {
   ACTIONS,
   ACTION_NAMES,
   validateTaskRequest,
@@ -841,6 +849,10 @@ async function tg(env: Env, method: string, payload: unknown): Promise<unknown> 
 }
 
 async function sendText(env: Env, chatId: number, text: string, replyMarkup?: unknown): Promise<void> {
+  // ORBIT 4.0 Phase 6: observe outbound replies for /device/voice requests.
+  // No-op unless a voice request is capturing (AsyncLocalStorage), so the
+  // Telegram path and all 45 handleMessage returns stay untouched.
+  recordReply(text);
   // Telegram hard-caps messages at 4096 chars; chunk if needed.
   for (let i = 0; i < text.length; i += 4000) {
     const payload: Record<string, unknown> = { chat_id: chatId, text: text.slice(i, i + 4000) };
@@ -4227,6 +4239,10 @@ export default {
         const tasks = await env.DB.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('QUEUED','RUNNING','WAITING_FOR_DEVICE','WAITING_FOR_APPROVAL')").first<{ n: number }>();
         const autoRuns = await env.DB.prepare("SELECT COUNT(*) AS n FROM automation_runs WHERE status IN ('DISPATCHED','RUNNING')").first<{ n: number }>();
         const lastVoice = await env.DB.prepare("SELECT created_at FROM voice_notes ORDER BY created_at DESC LIMIT 1").first<{ created_at: string }>();
+        const dvoiceToday = await env.DB
+          .prepare("SELECT COUNT(*) AS n FROM device_voice WHERE created_at >= ?")
+          .bind(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`)
+          .first<{ n: number }>();
         return json({
           ok: true,
           time: new Date().toISOString(),
@@ -4235,6 +4251,7 @@ export default {
           auto_runs_open: autoRuns?.n ?? 0,
           tasks_open: tasks?.n ?? 0,
           last_voice_note: lastVoice?.created_at ?? null,
+          device_voice_today: dvoiceToday?.n ?? 0,
           estop: estop.active,
         });
       } catch (e) {
@@ -4418,6 +4435,266 @@ export default {
         }
       }
       return jsonRes({ ok: outcome.ok, status: outcome.status, detail: outcome.detail });
+    }
+
+    // POST /device/voice (ORBIT 4.0 Phase 6): the desktop's push-to-talk
+    // upload. Raw WAV body + x-orbit-utterance (client idempotency key) +
+    // optional x-orbit-duration advisory. Same fail-closed transcription rules
+    // as Telegram voice, routed through the same handleMessage pipeline; the
+    // replies it sends are captured (AsyncLocalStorage) and returned so the
+    // device can speak them. Audio bytes are discarded after transcription —
+    // device_voice keeps metadata/transcript/reply only (spec retention rule).
+    if (request.method === "POST" && url.pathname === "/device/voice") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+
+      const utteranceId = (request.headers.get("x-orbit-utterance") ?? "").trim();
+      if (!DEVICE_UTTERANCE_RE.test(utteranceId)) {
+        await audit(env, "device", "voice_rejected", undefined, device.id, "missing/invalid x-orbit-utterance header");
+        return jsonRes({ ok: false, error: "x-orbit-utterance header required (8-64 chars of [A-Za-z0-9_-])" }, 400);
+      }
+      const advisoryRaw = Number(request.headers.get("x-orbit-duration"));
+      const advisorySec = Number.isFinite(advisoryRaw) && advisoryRaw > 0 ? advisoryRaw : null;
+      const bytes = await request.arrayBuffer();
+
+      const v = validateDeviceUtterance({
+        utteranceId,
+        bytes,
+        contentType: request.headers.get("content-type"),
+        advisorySec,
+      });
+      if (!v.ok) {
+        // Record the rejection (best effort) so limits stay auditable.
+        await env.DB
+          .prepare(
+            "INSERT INTO device_voice (id, device_id, utterance_id, status, duration_sec, size_bytes, error, created_at, processed_at) VALUES (?, ?, ?, 'failed', NULL, ?, ?, ?, ?) ON CONFLICT(utterance_id) DO NOTHING",
+          )
+          .bind(
+            await nextId(env.DB, "dvoice"),
+            device.id,
+            utteranceId,
+            bytes.byteLength,
+            v.detail,
+            new Date().toISOString(),
+            new Date().toISOString(),
+          )
+          .run()
+          .catch(() => undefined);
+        await audit(env, "device", "voice_rejected", undefined, device.id, `${utteranceId}: ${v.detail}`);
+        return jsonRes({ ok: false, error: v.detail, reply: v.reply }, 400);
+      }
+
+      // Routing context: the home chat (never fall back to 0) and the
+      // primary allowlisted user — a voice turn is always the owner's turn.
+      const home = await env.DB
+        .prepare("SELECT value FROM meta WHERE key = 'home_chat'")
+        .first<{ value: string }>();
+      const homeChat = home ? Number(home.value) : NaN;
+      if (!Number.isFinite(homeChat) || homeChat === 0) {
+        return jsonRes(
+          {
+            ok: false,
+            error: "no home chat configured",
+            reply: "ORBIT has no home chat yet — send /start to the bot on Telegram first.",
+          },
+          409,
+        );
+      }
+      const userId = Number(env.ALLOWED_USERS.split(",")[0]?.trim());
+      if (!Number.isFinite(userId)) {
+        return jsonRes({ ok: false, error: "ALLOWED_USERS is not configured" }, 500);
+      }
+
+      // Dedup: one pipeline run per utterance id. A retry after a lost
+      // response gets the stored result instead of a second transcription.
+      const claimed = await env.DB
+        .prepare(
+          "INSERT INTO device_voice (id, device_id, utterance_id, status, duration_sec, size_bytes, created_at) VALUES (?, ?, ?, 'queued', ?, ?, ?) ON CONFLICT(utterance_id) DO NOTHING RETURNING id",
+        )
+        .bind(await nextId(env.DB, "dvoice"), device.id, utteranceId, v.durationSec, bytes.byteLength, new Date().toISOString())
+        .first<{ id: string }>();
+      if (!claimed) {
+        const row = await env.DB
+          .prepare("SELECT status, transcript, language, reply, task_ids, error FROM device_voice WHERE utterance_id = ?")
+          .bind(utteranceId)
+          .first<{
+            status: string;
+            transcript: string | null;
+            language: string | null;
+            reply: string | null;
+            task_ids: string | null;
+            error: string | null;
+          }>();
+        if (row?.status === "done") {
+          return jsonRes({
+            ok: true,
+            utterance_id: utteranceId,
+            duplicate: true,
+            status: "done",
+            transcript: row.transcript ?? "",
+            language: row.language,
+            reply: row.reply ?? "",
+            task_ids: parseStoredTaskIds(row.task_ids),
+          });
+        }
+        if (row?.status === "failed") {
+          return jsonRes({
+            ok: false,
+            utterance_id: utteranceId,
+            duplicate: true,
+            status: "failed",
+            error: row.error ?? "failed",
+            reply: row.reply ?? "",
+          });
+        }
+        // Still processing: the original request owns this run — never start
+        // a second transcription of the same utterance.
+        return jsonRes({ ok: true, utterance_id: utteranceId, duplicate: true, status: "processing" });
+      }
+
+      // Persist the terminal state exactly once per utterance.
+      const finishRow = (fields: {
+        status: "done" | "failed";
+        transcript: string | null;
+        language: string | null;
+        reply: string | null;
+        error: string | null;
+        taskIds: string[];
+      }) =>
+        env.DB
+          .prepare(
+            "UPDATE device_voice SET status = ?, transcript = ?, language = ?, reply = ?, error = ?, task_ids = ?, processed_at = ? WHERE utterance_id = ?",
+          )
+          .bind(
+            fields.status,
+            fields.transcript,
+            fields.language,
+            fields.reply,
+            fields.error,
+            JSON.stringify(fields.taskIds),
+            new Date().toISOString(),
+            utteranceId,
+          )
+          .run();
+
+      // Transcribe (Workers AI whisper — separate free pool from OpenRouter;
+      // the bytes are discarded the moment this returns).
+      type TranscribeResult =
+        | { ok: true; outcome: ReturnType<typeof transcriptionOutcome> }
+        | { ok: false; error: string };
+      const transcribed: TranscribeResult = await (async () => {
+        try {
+          const raw = await withRetry(() => createWorkersAiWhisper(env.AI).transcribe(bytes), 2);
+          return { ok: true as const, outcome: transcriptionOutcome(raw) };
+        } catch (e) {
+          return { ok: false as const, error: e instanceof Error ? e.message : String(e) };
+        }
+      })();
+
+      if (!transcribed.ok) {
+        const err = transcribed.error;
+        const reply = "Couldn't transcribe that recording — speech recognition failed. Try again, or type your message.";
+        await finishRow({
+          status: "failed",
+          transcript: null,
+          language: null,
+          reply,
+          error: err.slice(0, 300),
+          taskIds: [],
+        });
+        await audit(env, "device", "voice_failed", undefined, device.id, `${utteranceId}: ${err.slice(0, 120)}`);
+        return jsonRes({ ok: false, utterance_id: utteranceId, error: err.slice(0, 300), reply });
+      }
+
+      const outcome = transcribed.outcome;
+      if (!outcome.proceed) {
+        // Empty/noise transcript: fail closed — no LLM call, nothing captured.
+        await finishRow({
+          status: "failed",
+          transcript: null,
+          language: null,
+          reply: outcome.reply,
+          error: outcome.detail,
+          taskIds: [],
+        });
+        await audit(env, "device", "voice_failed", undefined, device.id, `${utteranceId}: ${outcome.detail}`);
+        return jsonRes({ ok: false, utterance_id: utteranceId, error: outcome.detail, reply: outcome.reply });
+      }
+
+      // Same pipeline as typed messages: tools, smart capture, approvals, and
+      // the prompt's voice rule (heard dates are confirmed, never trusted).
+      // Replies are captured passively — Telegram still receives them. The
+      // route error travels out as the capture value (a closure assignment
+      // would be invisible to TypeScript's control-flow analysis).
+      const routeStartIso = new Date().toISOString();
+      const route = await withReplyCapture(async (): Promise<string | null> => {
+        try {
+          await handleMessage(env, homeChat, userId, wrapTranscript(outcome.text, outcome.language));
+          return null;
+        } catch (e) {
+          return e instanceof Error ? e.message : String(e);
+        }
+      });
+      const routeError = route.value;
+      const reply = joinReplies(route.replies);
+
+      // Tasks created while this utterance was handled (best-effort attribution
+      // by time window: a concurrent Telegram task can only be reported here
+      // too — never hidden from its own chat).
+      const newTasks = await env.DB
+        .prepare("SELECT id FROM tasks WHERE chat_id = ? AND created_at >= ? ORDER BY created_at")
+        .bind(homeChat, routeStartIso)
+        .all<{ id: string }>();
+      const taskIds = (newTasks.results ?? []).map((t) => t.id);
+
+      if (routeError) {
+        const spoken = reply || "ORBIT hit an error running that — check Telegram for details.";
+        await finishRow({
+          status: "failed",
+          transcript: outcome.text,
+          language: outcome.language ?? null,
+          reply: spoken,
+          error: routeError.slice(0, 300),
+          taskIds,
+        });
+        await audit(env, "device", "voice_failed", undefined, device.id, `${utteranceId}: route ${routeError.slice(0, 120)}`);
+        return jsonRes({
+          ok: false,
+          utterance_id: utteranceId,
+          status: "failed",
+          transcript: outcome.text,
+          language: outcome.language ?? null,
+          reply: spoken,
+          error: routeError.slice(0, 300),
+          task_ids: taskIds,
+        });
+      }
+
+      await finishRow({
+        status: "done",
+        transcript: outcome.text,
+        language: outcome.language ?? null,
+        reply,
+        error: null,
+        taskIds,
+      });
+      await audit(
+        env,
+        "device",
+        "voice_utterance",
+        undefined,
+        device.id,
+        `${utteranceId}: "${outcome.text.slice(0, 80)}" → ${taskIds.length} task(s)`,
+      );
+      return jsonRes({
+        ok: true,
+        utterance_id: utteranceId,
+        status: "done",
+        transcript: outcome.text,
+        language: outcome.language ?? null,
+        reply,
+        task_ids: taskIds,
+      });
     }
 
     if (request.method === "POST" && url.pathname === "/telegram/webhook") {
