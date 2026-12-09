@@ -83,6 +83,13 @@ and tagged `v4-phase1`-`v4-phase6`, plus release hardening below.
   restart inside that window loses no announcement.
 - This changelog and `docs/v4-report.md` (full ORBIT 4.0 report).
 - Backup scripts extended to **24 tables** (`device_voice` added).
+- **Backup pipeline repaired**: the scheduled 21:00 auto-backup commit was
+  failing silently (gitleaks lives in the WinGet Links dir, which the
+  task's registry PATH does not include). The scripts now prepend that dir
+  and log the real exit code, the task no longer stops when unplugged and
+  catches up missed runs, and the pre-commit hook falls back to the winget
+  gitleaks location. A gitleaks `generic-api-key` false positive on the
+  phrase "size/duration" was reworded.
 
 ### Security
 
