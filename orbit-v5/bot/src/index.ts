@@ -3,6 +3,17 @@
 
 import { todayIST, addDays } from "./time";
 import {
+  DEFAULT_PERSONALITY,
+  applyPersonalityPatch,
+  buildPersonaBlock,
+  classifyContext,
+  describePersonality,
+  normalizeStoredPersonality,
+  parsePersonalityPatch,
+  type PersonalityConfig,
+  type PersonalityPatch,
+} from "./personality";
+import {
   validateScheduleInput,
   isValidDate,
   isValidTime,
@@ -796,6 +807,25 @@ const TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "set_personality",
+      description:
+        "Update ORBIT's tone settings when the user asks to change how you speak (e.g. 'be less funny', 'more formal'). " +
+        "Pass only the fields the user asked to change. Tone only — never affects facts, data, or behaviour rules.",
+      parameters: {
+        type: "object",
+        properties: {
+          humour: { type: "string", enum: ["off", "low", "medium", "high"] },
+          verbosity: { type: "string", enum: ["concise", "normal", "detailed"] },
+          formality: { type: "string", enum: ["casual", "neutral", "formal"] },
+          emoji: { type: "string", enum: ["off", "sparse", "normal"] },
+          sarcasm: { type: "string", enum: ["off", "light", "regular"] },
+        },
+      },
+    },
+  },
 ] as unknown as unknown[];
 
 const MAX_TOOL_ROUNDS = 4;
@@ -1401,6 +1431,125 @@ function toolResult(id: string, name: string, output: string) {
   return { role: "tool", tool_call_id: id, name, content: output };
 }
 
+// ---------- Personality (ORBIT 5.0 Phase 1) ----------
+//
+// Config lives in meta key "personality" (JSON) — runtime-editable via
+// /personality or the set_personality tool, never a code change. One read
+// also picks up estop, so tone classification costs a single query.
+
+interface PersonaContextRow {
+  config: PersonalityConfig;
+  estop: boolean;
+}
+
+async function loadPersonaContext(env: Env): Promise<PersonaContextRow> {
+  const rows = await env.DB
+    .prepare("SELECT key, value FROM meta WHERE key IN ('personality', 'estop')")
+    .all<{ key: string; value: string }>()
+    .catch(() => null);
+  let config = DEFAULT_PERSONALITY;
+  let estop = false;
+  for (const r of rows?.results ?? []) {
+    if (r.key === "personality") {
+      try {
+        config = normalizeStoredPersonality(JSON.parse(r.value));
+      } catch {
+        config = DEFAULT_PERSONALITY; // corrupt row never blocks replies
+      }
+    } else if (r.key === "estop") {
+      try {
+        estop = !!(JSON.parse(r.value) as { active?: boolean }).active;
+      } catch {
+        estop = false;
+      }
+    }
+  }
+  return { config, estop };
+}
+
+async function savePersonality(env: Env, config: PersonalityConfig): Promise<void> {
+  const json = JSON.stringify(config);
+  await env.DB
+    .prepare("INSERT INTO meta (key, value) VALUES ('personality', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+    .bind(json, json)
+    .run();
+}
+
+/**
+ * Append the persona block to any LLM message array (briefings, discovery,
+ * weekly review — chat already carries it). Cron surfaces are "focused":
+ * substance first, humour capped. Returns the input array untouched if the
+ * config row cannot be read — tone must never break a scheduled job.
+ */
+async function withPersona(env: Env, messages: unknown[], ctx: "focused" | "casual" = "focused"): Promise<unknown[]> {
+  try {
+    const { config, estop } = await loadPersonaContext(env);
+    const toneCtx = estop ? "emergency" : ctx;
+    return [...messages, { role: "system", content: buildPersonaBlock(config, toneCtx, todayIST()) }];
+  } catch {
+    return messages;
+  }
+}
+
+/**
+ * Deterministic /personality handler: show, patch, or reset. No model in
+ * the way — tone edits must work on the day the quota has run out.
+ */async function handlePersonalityCommand(env: Env, chatId: number, userId: number, arg: string): Promise<void> {
+  const { config, estop } = await loadPersonaContext(env);
+  const ctx = classifyContext({ text: "", estop });
+  const patchRaw = arg.trim();
+
+  if (!patchRaw) {
+    await sendText(
+      env,
+      chatId,
+      `${describePersonality(config, ctx)}\n\nSet: /personality humour=low verbosity=concise\n` +
+        "Fields: humour (off|low|medium|high), verbosity (concise|normal|detailed), " +
+        "formality (casual|neutral|formal), emoji (off|sparse|normal), sarcasm (off|light|regular).\n" +
+        "/personality reset restores defaults.",
+    );
+    return;
+  }
+
+  if (patchRaw.toLowerCase() === "reset") {
+    await savePersonality(env, DEFAULT_PERSONALITY);
+    await audit(env, `telegram:${userId}`, "personality_reset");
+    await sendText(env, chatId, `Personality reset to defaults.\n\n${describePersonality(DEFAULT_PERSONALITY, ctx)}`);
+    return;
+  }
+
+  const parsed = parsePersonalityPatch(patchRaw);
+  if (!parsed.ok) {
+    await sendText(env, chatId, `Couldn't set that: ${parsed.error}`);
+    return;
+  }
+  const next = applyPersonalityPatch(config, parsed.patch);
+  await savePersonality(env, next);
+  await audit(env, `telegram:${userId}`, "personality_updated", undefined, undefined, JSON.stringify(parsed.patch));
+  await sendText(env, chatId, `Updated.\n\n${describePersonality(next, ctx)}`);
+}
+
+/** set_personality tool: model-mediated edits ("be less funny") with the same validation. */
+async function setPersonality(env: Env, args: Record<string, unknown>, source: string): Promise<string> {
+  const patch: PersonalityPatch = {};
+  for (const key of ["humour", "verbosity", "formality", "emoji", "sarcasm"] as const) {
+    if (typeof args[key] === "string") (patch as Record<string, string>)[key] = args[key] as string;
+  }
+  const raw = Object.entries(patch)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(" ");
+  const parsed = parsePersonalityPatch(raw);
+  if (!parsed.ok) return `error: ${parsed.error}`;
+  const { config } = await loadPersonaContext(env);
+  const next = applyPersonalityPatch(config, parsed.patch);
+  await savePersonality(env, next);
+  await audit(env, source, "personality_updated", undefined, undefined, JSON.stringify(parsed.patch));
+  return `personality updated: ${Object.entries(next)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ")}`;
+}
+
+
 // ---------- Main message handler ----------
 
 async function handleMessage(env: Env, chatId: number, userId: number, text: string): Promise<void> {
@@ -1431,6 +1580,13 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
       .join("\n");
     const md = `# ORBIT export (${todayIST()})\n\n## Records\n${fmtRows(rows)}\n\n## Plans\n${planLines || "(none yet)"}`;
     await sendText(env, chatId, md);
+    return;
+  }
+
+  // ---------- Personality (ORBIT 5.0 Phase 1) — deterministic ----------
+
+  if (trimmed === "/personality" || trimmed.startsWith("/personality ")) {
+    await handlePersonalityCommand(env, chatId, userId, trimmed.slice("/personality".length));
     return;
   }
 
@@ -1962,10 +2118,19 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   await pushMessage(env.DB, chatId, "user", trimmed);
   const history = await loadHistory(env.DB, chatId);
 
+  // Personality (Phase 1): one query also yields estop for tone calibration.
+  const persona = await loadPersonaContext(env);
+  const toneCtx = classifyContext({ text: trimmed, estop: persona.estop });
+  const personaBlock = buildPersonaBlock(persona.config, toneCtx, todayIST());
+
   const messages: unknown[] = [
     { role: "system", content: SYSTEM_PROMPT },
     ...history,
-    { role: "system", content: `Active user id: ${userId}. Source for saves: ${source}. Today: ${todayIST()} (Asia/Kolkata).` },
+    {
+      role: "system",
+      content:
+        `Active user id: ${userId}. Source for saves: ${source}. Today: ${todayIST()} (Asia/Kolkata).\n\n${personaBlock}`,
+    },
   ];
 
   let finalText = "";
@@ -2069,6 +2234,8 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
               }
             } else if (call.function.name === "get_task") {
               output = await taskLine(env, String(args.task_id ?? ""));
+            } else if (call.function.name === "set_personality") {
+              output = await setPersonality(env, args, source);
             } else {
               output = `unknown tool ${call.function.name}`;
             }
@@ -3825,7 +3992,7 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
   ];
 
   try {
-    const resp = await callLLM(env, messages);
+    const resp = await callLLM(env, await withPersona(env, messages));
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
       await releaseRun(env.DB, "discovery", today);
@@ -3898,7 +4065,7 @@ async function runBriefing(env: Env, force = false): Promise<string> {
       },
     ];
 
-    const resp = await callLLM(env, messages);
+    const resp = await callLLM(env, await withPersona(env, messages));
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
       await releaseRun(env.DB, "briefing", today);
@@ -4024,7 +4191,7 @@ async function runWeekly(env: Env, force = false): Promise<string> {
           `use only the measured stats and overdue list below. If the week was quiet, say so plainly.\n\n${weekStats}\n\nOverdue open:\n${overdueLines || "(none)"}`,
       },
     ];
-    const resp = await callLLM(env, messages);
+    const resp = await callLLM(env, await withPersona(env, messages));
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
       await releaseRun(env.DB, "weekly", today);

@@ -1,11 +1,36 @@
 # Changelog
 
-Notable changes to ORBIT 4.0. Format loosely follows
+Notable changes to ORBIT. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
 ORBIT 1.0-3.0 predate this file: their history lives in git and in the
 frozen `orbit-v1/`-`orbit-v3/` snapshots (see the repository root README).
-Each 4.0 phase shipped with its own doc, tests, tag and rollback plan.
+Each phase shipped with its own doc, tests, tag and rollback plan.
+
+## [5.0.0] - unreleased
+
+ORBIT 5.0 develops in `orbit-v5/` (forked from the frozen `orbit-v4/`,
+same Worker, same D1, additive migrations only).
+
+### Phase 1 - Personality system - `v5-phase1`, 2026-12-09
+
+- Central tone config (humour, verbosity, formality, emoji, sarcasm) stored
+  in D1 `meta`, editable at runtime via `/personality` (show/patch/reset)
+  or natural language through the `set_personality` tool — no code changes.
+- Context-calibrated humour, deterministic keyword classification:
+  emergency (estop or crisis wording) = humour off, focused work = capped
+  low, casual = configured level (default **high** per Phase 1 decision).
+- Anti-repetition is structural: a daily register rotation varies the
+  style day to day, and the persona block forbids reusing anything already
+  said in the conversation history (plus no forced references, performances,
+  insults, emoji spam, or filler).
+- Persona block injected into every LLM surface: chat (text + voice),
+  desktop voice, briefing, discovery, weekly review. Cron surfaces run
+  capped (`focused`); a config read failure never breaks a scheduled job.
+- Personality is tone only: the block restates that facts, tool results,
+  dates and confirmations are never shaped by it; errors stay plain.
+- Every config change is audited (`personality_updated`/`personality_reset`).
+- Docs: `docs/personality.md`. Tests: 40 new (435 bot total).
 
 ## [4.0.0] - 2026-12-09
 
