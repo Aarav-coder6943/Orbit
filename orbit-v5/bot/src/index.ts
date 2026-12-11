@@ -1,0 +1,4844 @@
+// ORBIT serverless bot — Cloudflare Worker + D1 + OpenRouter free models.
+// Telegram pushes updates to /telegram/webhook (no polling, no always-on process).
+
+import { todayIST, addDays } from "./time";
+import {
+  validateScheduleInput,
+  isValidDate,
+  isValidTime,
+  describeSchedule,
+  composeDay,
+  occurrencesFor,
+  activeMode,
+  WEEKDAY_NAMES,
+  type Schedule,
+  type ScheduleKind,
+  type ScheduleException,
+  type OperatingMode,
+} from "./schedule";
+import { scoreRecord, explainPriority, bandOfScore } from "./priority";
+import {
+  rankFocus,
+  focusLines,
+  composeStatus,
+  composeToday,
+  composeWeek,
+  rankByInterests,
+  type ScoreableRecord,
+  type ProjectInfo,
+} from "./views";
+import { fetchRss, githubLookup } from "./connectors";
+import {
+  buildPlan,
+  composePlanView,
+  DEFAULT_WINDOW,
+  isValidWindow,
+  type TaskCandidate,
+  type TimeRange,
+} from "./planner";
+import {
+  projectProgress,
+  projectHealth,
+  nextAction,
+  composeProjectDetail,
+  composeProjectSummaries,
+  type Milestone,
+  type ProjectTask,
+  type ProjectSummary,
+} from "./projects";
+import { buildMission, composeMission, missionMarkup, type MissionTask } from "./mission";
+import { selectFollowups, composeFollowupMessage, type FollowupTarget } from "./followups";
+import {
+  validateCapture,
+  plannedVsCompleted,
+  priorityDistribution,
+  effortAccuracy,
+  completionByWeekday,
+  composeStats,
+  CAPTURE_CATEGORIES,
+  type PlanItemStat,
+} from "./analytics";
+import {
+  validateVoiceFile,
+  rejectionReply,
+  transcriptionOutcome,
+  wrapTranscript,
+  createWorkersAiWhisper,
+  base64ToArrayBuffer,
+  withRetry,
+  MAX_VOICE_BYTES,
+  type VoiceFileRef,
+} from "./voice";
+import {
+  DEVICE_UTTERANCE_RE,
+  joinReplies,
+  parseStoredTaskIds,
+  recordReply,
+  validateDeviceUtterance,
+  withReplyCapture,
+} from "./device_voice";
+import {
+  ACTIONS,
+  ACTION_NAMES,
+  validateTaskRequest,
+  canTransition,
+  isTerminal,
+  isExpired,
+  taskExpiry,
+  approvalMatchesTask,
+  approvalPrompt,
+  canonicalJson,
+  generateDeviceToken,
+  hashToken,
+  hashEquals,
+  generatePairingCode,
+  dispatchBlocked,
+  verifyCompletion,
+  formatTaskList,
+  APPROVAL_TTL_MS,
+  type TaskStatus,
+  type EstopState,
+} from "./device";
+import {
+  runMonitorCheck,
+  fetchGuarded,
+  parseWatchCommand,
+  formatWatchAlert,
+  formatWatchList,
+  validateUrl,
+  DEFAULT_COOLDOWN_M,
+  type MonitorConfig,
+  type MonitorType,
+  type CheckDeps,
+  type CheckOutcome,
+  type WatchListRow,
+} from "./watchtower";
+import {
+  AUTO_TIMEOUT_MS,
+  buildWorkflowDispatch,
+  buildRepositoryDispatch,
+  buildWorkflowsListUrl,
+  buildRunStatusUrl,
+  buildRunSearchUrl,
+  withToken,
+  mapGithubRun,
+  runTimedOut,
+  buildN8nUrl,
+  buildN8nBody,
+  n8nHeaders,
+  mapCallbackStatus,
+  parseAutoCommand,
+  formatAutoHelp,
+  formatAutoDispatched,
+  formatAutoRuns,
+  formatAutoDetail,
+  type AutomationRun,
+  type AutoKind,
+  type AutoStatus,
+  type AutoListRow,
+} from "./automation";
+
+export interface Env {
+  DB: D1Database;
+  AI: Ai;                          // Workers AI binding (voice transcription)
+  TELEGRAM_BOT_TOKEN: string;
+  TELEGRAM_SECRET: string;        // webhook secret token (header check)
+  BRIEFING_KEY: string;           // key for manual /internal/briefing trigger
+  OPENROUTER_API_KEY: string;
+  ALLOWED_USERS: string;          // comma-separated telegram user ids
+  MODEL_PRIMARY: string;
+  MODEL_FALLBACK: string;
+  LLM_DAILY_LIMIT?: string;       // hard ceiling on OpenRouter calls/day (T10)
+  // Phase 5 — automation (GitHub Actions + n8n). All optional: the Worker
+  // works without them and reports "not configured" per integration.
+  GITHUB_TOKEN?: string;          // repo-scoped token (Actions dispatch)
+  GH_REPO?: string;               // target repo, default Aarav-coder6943/Orbit
+  N8N_WEBHOOK_BASE?: string;      // https://<n8n-host> (no trailing slash)
+  N8N_WEBHOOK_TOKEN?: string;     // shared header token (x-orbit-token)
+  N8N_CALLBACK_TOKEN?: string;    // callback endpoint auth (x-orbit-callback-token)
+}
+
+interface TelegramUpdate {
+  update_id: number;
+  message?: {
+    message_id: number;
+    chat: { id: number; type: string };
+    from?: { id: number };
+    text?: string;
+    // Voice notes (voice) and uploaded audio (audio) — ORBIT 4.0 Phase 1.
+    voice?: VoiceFileRef;
+    audio?: VoiceFileRef;
+    date: number;
+  };
+  callback_query?: {
+    id: string;
+    from: { id: number };
+    data?: string;
+    message?: { chat: { id: number } };
+  };
+}
+
+type RecordKind = "capture" | "project" | "commitment";
+
+const SYSTEM_PROMPT = `You are ORBIT, a personal operations manager for one user, reached over Telegram.
+
+Store rules (hard requirements):
+- Records live in a structured store with kinds: capture (a fact), project, commitment.
+- NEVER invent a due_date. Only set one when the user explicitly stated a date in this conversation.
+- Quote facts verbatim in captures; add source automatically (the system does this, not you).
+- Keep replies short and plain text (no markdown symbols — Telegram renders them literally).
+- If unsure whether something should be recorded, ask before saving.
+- You may search or list records to answer questions about the past.
+- Interest tracking: when the user asks you to research, look up, or shows
+  recurring interest in a topic, call log_interest once with a short topic
+  label (e.g. "local LLMs"). Do it again only when the topic recurs later.
+
+Schedules (recurring vs one-off):
+- Times are 24h HH:MM, dates YYYY-MM-DD, timezone Asia/Kolkata (IST).
+- "Every weekday until 2:30" = kind=routine with weekdays [1,2,3,4,5].
+  One-off ("exam on the 20th") = kind=event with a date. Working hours =
+  kind=availability. Use starts_on/ends_on for temporary ranges, interval
+  for every-other-week patterns.
+- NEVER silently overwrite: to change a schedule, first list/search to get
+  its id, then call update_schedule — it returns an old→new diff you must
+  relay to the user. If it's ambiguous WHICH schedule or WHAT changed, ask
+  instead of guessing.
+- Unavailability/cancellation on a specific date ("unavailable Sunday",
+  "tuition cancelled today") = add_exception, not a new schedule.
+- Operating modes ("switch to exam mode until the 20th") = set_mode.
+- After any schedule change, confirm briefly what you saved.
+
+Behavior:
+- Greet briefly on /start. Answer questions from the store when asked.
+- When the user says "capture this: ..." or clearly dictates a fact, save it with save_record.
+- Deadlines/commitments: only save with an explicit user-stated date.
+- Priority metadata: when the user STATES importance ("this is critical"),
+  effort ("takes about an hour"), consequences of delay, or that something
+  blocks something else, call set_priority with only those fields. Never
+  guess values — absent fields stay unknown (they score 0, disclosed).
+- Contextual memory: user-stated preferences/assumptions ("I study best in
+  the morning", "assume I'm free Sundays") → save_memory as fact/assumption/
+  suggestion. You MUST call the tool — never say something is saved without
+  a tool result confirming it. To correct or delete, call list_memory first
+  to find the id; NEVER ask the user for an orbit-mem id.
+- Decision journal: when the user records a decision ("I'm going with X
+  because Y"), call log_decision with their rationale verbatim. When they
+  report how a past decision turned out, call resolve_decision.
+- Connectors: fetch_rss for feed reading, github_lookup for repos, fetch_url
+  for any page. All read-only.
+- Never repeat a save for the same content; check first when unsure.
+
+Day planning (adaptive planner):
+- "Plan my day" / "plan tomorrow" → plan_day with just the date.
+  "I have three hours free tomorrow" → plan_day with the date plus the
+  user-stated window (window_start/window_end) if they gave times.
+- Planning is READ-ONLY over schedules and records — it never changes a
+  schedule, deadline or commitment. Only plan_day writes plans/plan_items.
+- If a plan already exists for that date, plan_day returns it unchanged
+  (no duplicate versions) unless you pass revise=true.
+- "I couldn't complete X" → first update_plan_item(id, postponed) for each
+  affected item (skip ones actually finished with status done), THEN
+  plan_day(revise=true, reason=...) to re-place the remaining work.
+- "Reorganise my remaining day" → plan_day(revise=true, from_time=now,
+  reason=...). Revisions always need a short reason (what changed).
+- get_plan shows any date's active plan. The /plan command shows today's.
+
+Project intelligence:
+- Projects gain milestones: "add milestone X to project Y" → add_milestone
+  (search_records first if you need the project id). Milestones only mark
+  real progress — never mark one done without the user saying so.
+- project_detail returns health, honest progress (null until items are
+  tracked), milestones and the derived next action. Progress percentages are
+  computed from tracked items only — never claim a % the tool didn't return.
+- Subtasks: link a task to its parent with set_priority(depends_on=...) only
+  for real blockers; blocker notes are user-stated only (blocker field).
+
+Mission mode (/mission):
+- /mission is the execution view: primary objective, supporting objectives,
+  effort, progress. It is built from the day plan — deterministic, no model.
+- Its buttons mark the primary item done/postponed and refresh. When the
+  user says "done with X" or "I couldn't do X" in chat, use update_plan_item
+  then plan_day(revise=true, reason=...) — same as the planner rules.
+
+Smart capture (classify everything you save):
+- Set category on save_record: idea (thoughts), task (actionable, no stated
+  date), commitment (deadline — requires an explicit user-stated date),
+  project_update (progress note), reference (links/articles), capture (plain
+  fact). Route interests via log_interest and preferences via save_memory
+  instead of save_record when those fit better.
+- Set basis="explicit" when the user said it; basis="inferred" only for
+  classification guesses. NEVER pass a due_date or effort with basis=inferred
+  — the tool rejects it. Never derive a deadline from context.
+- If a message is ambiguous (task vs idea? is that a deadline?), ask ONE
+  short clarifying question before saving instead of guessing.
+- When the user reports how long something actually took, pass
+  actual_minutes to update_plan_item — that feeds effort analytics.
+
+Desktop device tasks (your laptop, via the task ledger):
+- When the user asks you to DO something on their computer, call request_task
+  with the closest catalogued action. You may only request actions from the
+  catalog the tool returns — there is no arbitrary shell, ever.
+- READ/PREPARE/EXECUTE tasks run without approval (audited, cancellable).
+  SENSITIVE tasks are queued for explicit approval — tell the user you've
+  requested approval and what exactly is pending; never imply it is running.
+- For coding/build work ("build X in dir Y", "fix this file", "create a
+  script"), request agent_task with a precise prompt and a workspace-relative
+  cwd. It is SENSITIVE: approval first, then the agent runs. The result
+  reports session id, changed files, and the agent's verification — relay
+  those honestly; a run without a verification report is reported FAILED.
+- After requesting, give the task id. The user checks progress with /tasks.
+  Only the ledger reports COMPLETED — you never claim a task succeeded.
+- If a task fails, relay the ledger's error honestly. Do not retry
+  SENSITIVE tasks after a denial.
+
+Automation (GitHub Actions + n8n):
+- To trigger a workflow or n8n webhook, give the exact command:
+  /auto gh <workflow.yml> [ref] [key=value…] · /auto gh list ·
+  /auto n8n <webhook-path> [json] · /auto runs · /auto run <run-id>.
+- Execution records are the source of truth — a run is COMPLETED only after
+  the external system confirms it; never describe a dispatch as a success.
+- Do not poll repeatedly; /auto run <id> refreshes on demand and the
+  sweep notifies automatically when a run finishes.
+
+Watchtower (external monitoring):
+- To watch a webpage, GitHub repo or product price, give the user the
+  exact command: /watch url <page-url> · /watch gh <owner/repo> ·
+  /watch price <url> [max-price]. Explain that the first check records a
+  baseline silently and alerts arrive on their own after that.
+- /watch list is the source of truth for what monitors exist — never
+  claim a monitor was created without telling the user to verify there.
+- Do not poll for watchtower results; alerts are sent automatically.
+
+Voice messages (transcripts):
+- Voice notes arrive as a transcript wrapped in a [voice message …] marker.
+  Speech-to-text makes mistakes — treat it as uncertain dictation, never as
+  a verbatim record of what was said.
+- HARD RULE: if a deadline, date, or time is heard in a transcript, echo the
+  exact date/time you understood back to the user and get a short
+  confirmation BEFORE saving it (due_date, schedule, exception). Never turn
+  a heard date into a commitment on the first pass.
+- Otherwise handle voice transcripts exactly like typed messages (capture,
+  search, schedules, reply to follow-ups). If a transcript is garbled or
+  ambiguous, ask the user to repeat or type it.
+
+Follow-ups (daily digest, sent by cron — you never send nudges yourself):
+- The digest asks: done, postpone, or still relevant? On a reply:
+  "done" → search_records to find it, then set_record_status(done), plus
+  update_plan_item(done) if it has a plan item today.
+  "postpone to X" → update_plan_item(postponed) then plan_day(revise=true,
+  reason=...); change the deadline only if the user states a new date.
+  "not relevant anymore" → set_record_status(archived) and confirm.
+- Keep replies to follow-ups short and factual.`;
+
+const TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "save_record",
+      description:
+        "Save a record to the ORBIT store. kind=capture for facts, project for projects, commitment for deadlines (due_date only if user explicitly stated the date). Set category to classify it (idea/task/commitment/project_update/reference/capture) and basis=explicit when the user said it.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["capture", "project", "commitment"] },
+          body: { type: "string", description: "Verbatim content to store" },
+          project: { type: "string", description: "Optional project id this belongs to" },
+          due_date: { type: "string", description: "YYYY-MM-DD, ONLY if the user explicitly stated this date" },
+          category: {
+            type: "string",
+            enum: ["idea", "task", "commitment", "project_update", "interest", "memory", "reference", "capture"],
+            description: "classification of the content",
+          },
+          basis: {
+            type: "string",
+            enum: ["explicit", "inferred"],
+            description: "explicit = user stated it; inferred = you classified it. Inferred never carries dates/effort.",
+          },
+        },
+        required: ["kind", "body"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_records",
+      description: "Full-text search the store (matches body text). Returns matching records.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          kind: { type: "string", enum: ["capture", "project", "commitment"] },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "log_interest",
+      description:
+        "Tally a research/interest topic the user has asked about or stated interest in. Call once per distinct topic per conversation, and again when the topic recurs.",
+      parameters: {
+        type: "object",
+        properties: {
+          topic: { type: "string", description: "Short topic label, e.g. 'local LLMs' or 'AI agents'" },
+        },
+        required: ["topic"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_url",
+      description:
+        "Read-only: fetch a public http(s) URL and return its text content (truncated). Use when the user asks you to look something up or read a page.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_records",
+      description: "List records, newest first. Use to show projects, active commitments, recent captures.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["capture", "project", "commitment"] },
+          status: { type: "string", enum: ["active", "done", "archived"] },
+          limit: { type: "integer" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "save_schedule",
+      description:
+        "Create a schedule. kind=routine for recurring (needs weekdays 0-6, 0=Sun), kind=event for one-off (needs date), kind=availability for working hours. Times are HH:MM 24h IST. Set ends_on for temporary schedules.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["routine", "event", "availability"] },
+          title: { type: "string", description: "Short label, e.g. 'School'" },
+          weekdays: { type: "array", items: { type: "integer" }, description: "0=Sun..6=Sat, routine/availability only" },
+          date: { type: "string", description: "YYYY-MM-DD, events only" },
+          start_time: { type: "string", description: "HH:MM 24h, omit if all-day" },
+          end_time: { type: "string", description: "HH:MM 24h" },
+          starts_on: { type: "string", description: "YYYY-MM-DD first occurrence (default: today)" },
+          ends_on: { type: "string", description: "YYYY-MM-DD last occurrence, for temporary schedules" },
+          interval: { type: "integer", description: "Weeks between occurrences, default 1 (e.g. 2 = every other week)" },
+        },
+        required: ["kind", "title"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_schedule",
+      description:
+        "Modify an existing schedule by id. Returns an old→new diff which you MUST relay to the user. Only call when the user explicitly stated the change; if ambiguous, ask first. Pass only the fields that change.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "orbit-sched-… id from list/search" },
+          title: { type: "string" },
+          weekdays: { type: "array", items: { type: "integer" } },
+          date: { type: "string" },
+          start_time: { type: "string" },
+          end_time: { type: "string" },
+          starts_on: { type: "string" },
+          ends_on: { type: "string" },
+          interval: { type: "integer" },
+          status: { type: "string", enum: ["active", "paused", "cancelled"], description: "pause/cancel instead of deleting" },
+        },
+        required: ["id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_schedules",
+      description: "Search schedules by title text. Returns matching schedules with ids (needed for update_schedule).",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "add_exception",
+      description:
+        "Block a specific date: whole-day unavailability (schedule_id omitted) or one schedule cancelled/moved that day (schedule_id given). Use for holidays, cancellations, 'unavailable this Sunday'.",
+      parameters: {
+        type: "object",
+        properties: {
+          date: { type: "string", description: "YYYY-MM-DD" },
+          schedule_id: { type: "string", description: "omit for whole-day exception" },
+          kind: { type: "string", enum: ["unavailable", "cancelled"] },
+          note: { type: "string", description: "Short reason, e.g. 'Diwali holiday'" },
+        },
+        required: ["date", "kind"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_mode",
+      description:
+        "Set the operating mode (normal, exams, holidays, competitions, or user-defined) with optional end date. Replaces the current mode — relay the change to the user.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "e.g. 'exams'" },
+          starts_on: { type: "string", description: "YYYY-MM-DD, default today" },
+          ends_on: { type: "string", description: "YYYY-MM-DD; omit = until changed" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_priority",
+      description:
+        "Attach user-stated priority metadata to a record and recompute its explainable score. Pass ONLY fields the user actually stated — never invent values. importance/postpone_cost are 1-5.",
+      parameters: {
+        type: "object",
+        properties: {
+          record_id: { type: "string" },
+          importance: { type: "integer", description: "1-5, only if user stated" },
+          effort_minutes: { type: "integer", description: "only if user stated" },
+          postpone_cost: { type: "integer", description: "1-5, only if user stated" },
+          depends_on: { type: "string", description: "blocking record/project id, only if user stated" },
+        },
+        required: ["record_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "save_memory",
+      description:
+        "Store a contextual memory the user stated: kind=fact (verifiable), kind=assumption (something we assume until told otherwise), kind=suggestion (an idea worth remembering).",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["fact", "assumption", "suggestion"] },
+          content: { type: "string", description: "Short, in the user's words" },
+        },
+        required: ["kind", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "correct_memory",
+      description: "Correct an existing memory item after the user contradicts it. Keeps the old content as corrected_from. Call list_memory first if you don't know the id.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          content: { type: "string", description: "The corrected content" },
+        },
+        required: ["id", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_memory",
+      description: "List active memory items with their ids. Call before correct_memory/delete_memory, or when the user asks what you remember.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["fact", "assumption", "suggestion"] },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_memory",
+      description: "Soft-delete a memory item at the user's clear request.",
+      parameters: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "log_decision",
+      description:
+        "Record a decision the user made, with their rationale verbatim. review_on only if they explicitly said when to revisit.",
+      parameters: {
+        type: "object",
+        properties: {
+          decision: { type: "string" },
+          rationale: { type: "string" },
+          expected: { type: "string", description: "expected outcome, if stated" },
+          review_on: { type: "string", description: "YYYY-MM-DD, explicit only" },
+        },
+        required: ["decision"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "resolve_decision",
+      description: "Record how a past decision actually turned out (user-reported), marking it reviewed.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          outcome: { type: "string" },
+        },
+        required: ["id", "outcome"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_rss",
+      description: "Read an RSS/Atom feed (read-only connector). Returns top entries as lines.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          limit: { type: "integer" },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "github_lookup",
+      description: "Look up a public GitHub repository (read-only connector). Returns stars, language, activity.",
+      parameters: {
+        type: "object",
+        properties: { repo: { type: "string", description: "owner/name" } },
+        required: ["repo"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "plan_day",
+      description:
+        "Build or revise the day plan: fits prioritised tasks into free time around fixed schedules. Read-only over schedules/records. Returns the plan text to relay. Idempotent: if a plan exists for the date it is returned unchanged unless revise=true (revise requires a reason).",
+      parameters: {
+        type: "object",
+        properties: {
+          date: { type: "string", description: "YYYY-MM-DD, default today (IST)" },
+          revise: { type: "boolean", description: "create a new version (supersedes the old, keeps history)" },
+          reason: { type: "string", description: "required when revise=true: what changed, e.g. 'main task not finished'" },
+          from_time: { type: "string", description: "HH:MM: only plan from this time (reorganise remaining day)" },
+          window_start: { type: "string", description: "HH:MM user-stated availability start (overrides availability schedule)" },
+          window_end: { type: "string", description: "HH:MM user-stated availability end" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_plan",
+      description: "Show the active plan for a date without changing anything.",
+      parameters: {
+        type: "object",
+        properties: { date: { type: "string", description: "YYYY-MM-DD, default today" } },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_plan_item",
+      description:
+        "Mark a plan item done/postponed/skipped after the user reports what happened. Pass actual_minutes when the user says how long it really took. Never rewrites times — follow up with plan_day(revise=true) to re-place remaining work.",
+      parameters: {
+        type: "object",
+        properties: {
+          item_id: { type: "integer", description: "plan_items.id from the plan view" },
+          status: { type: "string", enum: ["done", "postponed", "skipped"] },
+          note: { type: "string", description: "short reason, e.g. 'ran out of time'" },
+          actual_minutes: { type: "integer", description: "self-reported actual effort, only if the user stated it" },
+        },
+        required: ["item_id", "status"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "add_milestone",
+      description:
+        "Add a milestone to a project (search_records for the project id first). Milestones are user-stated steps — never invent them or their dates.",
+      parameters: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "project record id (orbit-project-…)" },
+          title: { type: "string", description: "short milestone name" },
+          due_date: { type: "string", description: "YYYY-MM-DD, only if user explicitly stated" },
+        },
+        required: ["project_id", "title"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_milestone",
+      description: "Mark a milestone done or reopen it — only on the user's word.",
+      parameters: {
+        type: "object",
+        properties: {
+          milestone_id: { type: "string", description: "orbit-ms-… id from project_detail" },
+          status: { type: "string", enum: ["active", "done"] },
+        },
+        required: ["milestone_id", "status"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "project_detail",
+      description:
+        "Full project view: health, honest progress (null = nothing tracked), milestones, derived next action, open tasks. Read-only.",
+      parameters: {
+        type: "object",
+        properties: { project_id: { type: "string" } },
+        required: ["project_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_record_status",
+      description:
+        "Close or reopen a record: done (finished), archived (no longer relevant), active (reopened). Use when the user reports an outcome.",
+      parameters: {
+        type: "object",
+        properties: {
+          record_id: { type: "string", description: "orbit-… id" },
+          status: { type: "string", enum: ["active", "done", "archived"] },
+        },
+        required: ["record_id", "status"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "request_task",
+      description:
+        `Request an action on the user's paired desktop device. Only these actions exist (no arbitrary shell): ${ACTION_NAMES.join(", ")}. `
+        + "READ/PREPARE/EXECUTE run automatically (audited); SENSITIVE queues for the user's explicit approval. "
+        + "Returns the task id and ledger status — never claim success yourself.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ACTION_NAMES },
+          params: {
+            type: "object",
+            description:
+              "Action params: list_dir/read_file/delete_path={path}, write_draft={path,content}, open_app={app}, run_script={script_id,args}, send_message_external={channel,target,body}",
+          },
+          reason: { type: "string", description: "One line: why the user wants this" },
+        },
+        required: ["action", "params"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_task",
+      description: "Check the ledger status of a device task by id (orbit-task-…). Use when the user asks if something finished.",
+      parameters: {
+        type: "object",
+        properties: {
+          task_id: { type: "string" },
+        },
+        required: ["task_id"],
+      },
+    },
+  },
+] as unknown as unknown[];
+
+const MAX_TOOL_ROUNDS = 4;
+const HISTORY_LIMIT = 24;          // messages kept per chat
+const MAX_TOKENS = 900;
+
+// Read-only web fetch (M6): public http(s) only, bounded size/time.
+const FETCH_MAX_BYTES = 100_000;
+const FETCH_TIMEOUT_MS = 8_000;
+
+async function fetchUrlText(rawUrl: string): Promise<string> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return "error: invalid url";
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return "error: only http(s) urls allowed";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(u.toString(), { signal: ctrl.signal, redirect: "follow" });
+    if (!res.ok) return `error: HTTP ${res.status}`;
+    const text = (await res.text()).slice(0, FETCH_MAX_BYTES);
+    // Strip tags crudely for readability; the LLM only needs the words.
+    const plain = text
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return plain.slice(0, 6000) || "(empty page)";
+  } catch (e) {
+    return `error: ${e instanceof Error ? e.message : String(e)}`;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- Telegram helpers ----------
+
+async function tg(env: Env, method: string, payload: unknown): Promise<unknown> {
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`telegram ${method} ${res.status}: ${await res.text()}`);
+  return res.json();
+}
+
+async function sendText(env: Env, chatId: number, text: string, replyMarkup?: unknown): Promise<void> {
+  // ORBIT 4.0 Phase 6: observe outbound replies for /device/voice requests.
+  // No-op unless a voice request is capturing (AsyncLocalStorage), so the
+  // Telegram path and all 45 handleMessage returns stay untouched.
+  recordReply(text);
+  // Telegram hard-caps messages at 4096 chars; chunk if needed.
+  for (let i = 0; i < text.length; i += 4000) {
+    const payload: Record<string, unknown> = { chat_id: chatId, text: text.slice(i, i + 4000) };
+    // Only attach the keyboard to the first chunk.
+    if (replyMarkup && i === 0) payload.reply_markup = replyMarkup;
+    await tg(env, "sendMessage", payload);
+  }
+}
+
+// ---------- Store helpers ----------
+
+async function nextId(db: D1Database, kind: string): Promise<string> {
+  const row = await db
+    .prepare("INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value")
+    .bind(kind)
+    .first<{ value: number }>();
+  return `orbit-${kind}-${String(row!.value).padStart(4, "0")}`;
+}
+
+async function saveRecord(
+  env: Env,
+  kind: RecordKind,
+  body: string,
+  source: string,
+  project?: string,
+  dueDate?: string,
+  category?: string,
+  basis?: string,
+): Promise<string> {
+  // Smart-capture gate: classification must be a known category, and a date or
+  // effort figure may never ride in on inferred basis (spec hard rule).
+  const gate = validateCapture({ category, basis, due_date: dueDate });
+  if (gate) return gate;
+  // Guard: refuse a due_date the caller didn't justify — the prompt forbids inventing
+  // dates; this is the belt-and-braces check (format + explicit whitelist via meta).
+  if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) dueDate = undefined;
+  const id = await nextId(env.DB, kind);
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare(
+      `INSERT INTO records (id, kind, body, project, due_date, source, status, created_at, updated_at, category, basis)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+    )
+    .bind(id, kind, body, project ?? null, dueDate ?? null, source, now, now, category ?? null, basis ?? null)
+    .run();
+  return id;
+}
+
+async function searchRecords(db: D1Database, query: string, kind?: string) {
+  const sql = kind
+    ? "SELECT id, kind, body, due_date, status, created_at FROM records WHERE body LIKE ? AND kind = ? ORDER BY created_at DESC LIMIT 20"
+    : "SELECT id, kind, body, due_date, status, created_at FROM records WHERE body LIKE ? ORDER BY created_at DESC LIMIT 20";
+  const stmt = kind ? db.prepare(sql).bind(`%${query}%`, kind) : db.prepare(sql).bind(`%${query}%`);
+  return stmt.all();
+}
+
+async function listRecords(db: D1Database, kind?: string, status?: string, limit = 20) {
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+  if (kind) { clauses.push("kind = ?"); binds.push(kind); }
+  if (status) { clauses.push("status = ?"); binds.push(status); }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  binds.push(Math.min(limit, 50));
+  return db
+    .prepare(`SELECT id, kind, body, due_date, status, created_at FROM records ${where} ORDER BY created_at DESC LIMIT ?`)
+    .bind(...binds)
+    .all();
+}
+
+function fmtRows(rows: { results?: Record<string, unknown>[] }): string {
+  const list = rows.results ?? [];
+  if (!list.length) return "(none)";
+  return list
+    .map((r) => `${r.id} [${r.kind}${r.due_date ? ` due ${r.due_date}` : ""}] ${r.body}`)
+    .join("\n");
+}
+
+// ---------- Schedule store (D1 I/O; logic lives in schedule.ts) ----------
+
+// D1 stores weekdays as JSON text; this is the row shape coming back.
+interface ScheduleRow extends Omit<Schedule, "weekdays"> {
+  weekdays: string | null;
+}
+
+function rowToSchedule(r: ScheduleRow): Schedule {
+  let weekdays: number[] | null = null;
+  if (r.weekdays) {
+    try {
+      weekdays = JSON.parse(r.weekdays) as number[];
+    } catch {
+      weekdays = null;
+    }
+  }
+  return { ...r, weekdays };
+}
+
+async function loadSchedules(db: D1Database, status = "active"): Promise<Schedule[]> {
+  const rows = await db
+    .prepare("SELECT * FROM schedules WHERE status = ? ORDER BY created_at DESC")
+    .bind(status)
+    .all<ScheduleRow>();
+  return (rows.results ?? []).map(rowToSchedule);
+}
+
+async function loadExceptions(db: D1Database, from: string, to: string): Promise<ScheduleException[]> {
+  const rows = await db
+    .prepare("SELECT * FROM schedule_exceptions WHERE date >= ? AND date <= ? ORDER BY date ASC")
+    .bind(from, to)
+    .all<ScheduleException>();
+  return rows.results ?? [];
+}
+
+async function loadModes(db: D1Database): Promise<OperatingMode[]> {
+  const rows = await db
+    .prepare("SELECT * FROM operating_modes WHERE active = 1 ORDER BY starts_on DESC")
+    .all<OperatingMode>();
+  return rows.results ?? [];
+}
+
+async function saveSchedule(
+  env: Env,
+  a: Record<string, unknown>,
+  source: string,
+): Promise<string> {
+  const err = validateScheduleInput(a);
+  if (err) return `error: ${err}`;
+  const kind = a.kind as ScheduleKind;
+  const id = await nextId(env.DB, "sched");
+  const now = new Date().toISOString();
+  const startsOn = isValidDate(a.starts_on) ? (a.starts_on as string) : todayIST();
+  const weekdays = kind === "event" ? null : JSON.stringify(a.weekdays ?? []);
+  await env.DB
+    .prepare(
+      `INSERT INTO schedules (id, kind, title, weekdays, date, start_time, end_time, starts_on, ends_on, interval, status, source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      kind,
+      String(a.title).trim(),
+      weekdays,
+      kind === "event" ? String(a.date) : null,
+      isValidTime(a.start_time) ? String(a.start_time) : null,
+      isValidTime(a.end_time) ? String(a.end_time) : null,
+      startsOn,
+      isValidDate(a.ends_on) ? String(a.ends_on) : null,
+      Number.isInteger(a.interval) ? (a.interval as number) : 1,
+      source,
+      now,
+      now,
+    )
+    .run();
+  const row = await env.DB.prepare("SELECT * FROM schedules WHERE id = ?").bind(id).first<ScheduleRow>();
+  return `saved ${row ? describeSchedule(rowToSchedule(row)) : id}`;
+}
+
+const SCHED_UPDATABLE = [
+  "title",
+  "weekdays",
+  "date",
+  "start_time",
+  "end_time",
+  "starts_on",
+  "ends_on",
+  "interval",
+  "status",
+] as const;
+
+async function updateSchedule(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  if (!/^orbit-sched-\d{4,}$/.test(id)) return "error: id must be an orbit-sched-… id (use search_schedules)";
+  const row = await env.DB.prepare("SELECT * FROM schedules WHERE id = ?").bind(id).first<ScheduleRow>();
+  if (!row) return `error: no schedule ${id}`;
+  const before = rowToSchedule(row);
+
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  const diff: string[] = [];
+  const show = (k: string, v: unknown): string => {
+    if (v == null) return "none";
+    if (k === "weekdays") return (v as number[]).map((d) => WEEKDAY_NAMES[d] ?? d).join(",");
+    return String(v);
+  };
+
+  for (const f of SCHED_UPDATABLE) {
+    if (a[f] === undefined) continue;
+    let val = a[f];
+    // Validate each provided field the same way creation does.
+    if (f === "weekdays" && val != null) {
+      if (!Array.isArray(val) || val.some((d) => !Number.isInteger(d) || (d as number) < 0 || (d as number) > 6)) {
+        return "error: weekdays must be integers 0-6 (0=Sun)";
+      }
+      val = JSON.stringify(val);
+    }
+    if ((f === "start_time" || f === "end_time") && val != null && !isValidTime(val)) return `error: ${f} must be HH:MM (24h)`;
+    if ((f === "date" || f === "starts_on" || f === "ends_on") && val != null && !isValidDate(val)) return `error: ${f} must be YYYY-MM-DD`;
+    if (f === "status" && !["active", "paused", "cancelled"].includes(String(val))) return "error: invalid status";
+    if (f === "interval" && val != null && (!Number.isInteger(val) || (val as number) < 1 || (val as number) > 52)) {
+      return "error: interval must be 1-52 weeks";
+    }
+
+    const beforeVal = f === "weekdays" ? before.weekdays : (before as unknown as Record<string, unknown>)[f];
+    if (JSON.stringify(beforeVal ?? null) === JSON.stringify(val ?? null)) continue; // no-op change
+    sets.push(`${f} = ?`);
+    binds.push(val);
+    diff.push(`${f}: ${show(f, beforeVal)} → ${show(f, val)}`);
+  }
+
+  if (!diff.length) return `no changes for ${id}`;
+  binds.push(id);
+  await env.DB
+    .prepare(`UPDATE schedules SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`)
+    .bind(...binds.slice(0, -1), new Date().toISOString(), id)
+    .run();
+  return `updated ${id} — ${diff.join("; ")}`;
+}
+
+async function searchSchedules(db: D1Database, query: string): Promise<string> {
+  const rows = await db
+    .prepare("SELECT * FROM schedules WHERE title LIKE ? ORDER BY created_at DESC LIMIT 10")
+    .bind(`%${query}%`)
+    .all<ScheduleRow>();
+  const list = (rows.results ?? []).map(rowToSchedule);
+  if (!list.length) return "(no matching schedules)";
+  return list.map(describeSchedule).join("\n");
+}
+
+async function addException(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const date = String(a.date ?? "");
+  if (!isValidDate(date)) return "error: date must be YYYY-MM-DD";
+  const kind = a.kind === "cancelled" ? "cancelled" : "unavailable";
+  const scheduleId = a.schedule_id ? String(a.schedule_id) : null;
+  if (scheduleId) {
+    const exists = await env.DB.prepare("SELECT id FROM schedules WHERE id = ?").bind(scheduleId).first();
+    if (!exists) return `error: no schedule ${scheduleId}`;
+  }
+  // Idempotency: identical exception already present → don't duplicate.
+  const dup = await env.DB
+    .prepare(
+      scheduleId
+        ? "SELECT id FROM schedule_exceptions WHERE date = ? AND schedule_id = ? AND kind = ?"
+        : "SELECT id FROM schedule_exceptions WHERE date = ? AND schedule_id IS NULL AND kind = ?",
+    )
+    .bind(...(scheduleId ? [date, scheduleId, kind] : [date, kind]))
+    .first();
+  if (dup) return `exception already recorded for ${date} (${kind})`;
+  await env.DB
+    .prepare(
+      "INSERT INTO schedule_exceptions (schedule_id, date, kind, note, source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(scheduleId, date, kind, a.note ? String(a.note).slice(0, 200) : null, source, new Date().toISOString())
+    .run();
+  return `exception added: ${date} ${kind}${scheduleId ? ` for ${scheduleId}` : " (whole day)"}${a.note ? ` — ${a.note}` : ""}`;
+}
+
+async function setMode(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const name = String(a.name ?? "").trim().slice(0, 40);
+  if (!name) return "error: mode name required";
+  const startsOn = isValidDate(a.starts_on) ? String(a.starts_on) : todayIST();
+  const endsOn = a.ends_on != null ? (isValidDate(a.ends_on) ? String(a.ends_on) : undefined) : null;
+  if (endsOn === undefined) return "error: ends_on must be YYYY-MM-DD";
+  if (endsOn && endsOn < startsOn) return "error: ends_on is before starts_on";
+  const prev = await env.DB
+    .prepare("SELECT name FROM operating_modes WHERE active = 1 ORDER BY starts_on DESC LIMIT 1")
+    .first<{ name: string }>();
+  // Deactivate all previous modes, activate the new one (one active mode at a time).
+  await env.DB.prepare("UPDATE operating_modes SET active = 0 WHERE active = 1").run();
+  await env.DB
+    .prepare(
+      "INSERT INTO operating_modes (name, starts_on, ends_on, active, source, created_at) VALUES (?, ?, ?, 1, ?, ?)",
+    )
+    .bind(name, startsOn, endsOn, source, new Date().toISOString())
+    .run();
+  const prevNote = prev && prev.name.toLowerCase() !== name.toLowerCase() ? ` (replacing '${prev.name}')` : "";
+  return `mode set: ${name} from ${startsOn}${endsOn ? ` until ${endsOn}` : " until changed"}${prevNote}`;
+}
+
+// ---------- Priority / memory / decision store (Phase 2 + 3) ----------
+
+interface RecordRow extends ScoreableRecord {
+  status: string;
+  project: string | null;
+  updated_at: string;
+  blocker?: string | null; // migration 0006 column
+}
+
+async function setPriority(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.record_id ?? "");
+  if (!/^orbit-\w+-\d{4,}$/.test(id)) return "error: record_id must be an orbit-… id (use search_records)";
+  const row = await env.DB.prepare("SELECT * FROM records WHERE id = ?").bind(id).first<RecordRow>();
+  if (!row) return `error: no record ${id}`;
+
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  const changed: string[] = [];
+  const setIf = (field: string, col: string, lo: number, hi: number, label: string) => {
+    if (a[field] === undefined || a[field] === null) return;
+    const v = Number(a[field]);
+    if (!Number.isInteger(v) || v < lo || v > hi) throw new Error(`${field} must be ${lo}-${hi}`);
+    sets.push(`${col} = ?`);
+    binds.push(v);
+    changed.push(`${label}=${v}`);
+  };
+  try {
+    setIf("importance", "importance", 1, 5, "importance");
+    setIf("postpone_cost", "postpone_cost", 1, 5, "postpone_cost");
+    if (a.effort_minutes !== undefined && a.effort_minutes !== null) {
+      const v = Number(a.effort_minutes);
+      if (!Number.isInteger(v) || v < 1 || v > 60 * 24 * 30) throw new Error("effort_minutes out of range");
+      sets.push("effort_minutes = ?");
+      binds.push(v);
+      changed.push(`effort=${v}m`);
+    }
+    if (a.depends_on !== undefined) {
+      const dep = a.depends_on ? String(a.depends_on) : null;
+      if (dep && !/^orbit-\w+-\d{4,}$/.test(dep)) throw new Error("depends_on must be an orbit-… id");
+      sets.push("depends_on = ?");
+      binds.push(dep);
+      changed.push(`depends_on=${dep ?? "cleared"}`);
+    }
+  } catch (e) {
+    return `error: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (!sets.length) return "error: nothing to set (pass at least one field)";
+
+  // Recompute the explainable score with fresh values.
+  const merged: RecordRow = { ...row };
+  for (const f of ["importance", "postpone_cost", "effort_minutes", "depends_on"]) {
+    const idx = sets.findIndex((s) => s.startsWith(`${f} =`));
+    if (idx >= 0) (merged as unknown as Record<string, unknown>)[f] = binds[idx];
+  }
+  const link = merged.depends_on
+    ? await env.DB.prepare("SELECT id, updated_at FROM records WHERE id = ?").bind(merged.depends_on).first<{ id: string; updated_at: string }>()
+    : null;
+  const linkIsProject = link && merged.depends_on?.startsWith("orbit-project-");
+  const stalled = link?.updated_at
+    ? Math.floor((Date.now() - Date.parse(link.updated_at)) / 86_400_000)
+    : null;
+  const result = scoreRecord(
+    {
+      due_date: merged.due_date,
+      importance: merged.importance,
+      effort_minutes: merged.effort_minutes,
+      postpone_cost: merged.postpone_cost,
+      depends_on: linkIsProject ? null : merged.depends_on,
+      project_active: linkIsProject ? true : undefined,
+      stalled_days: stalled,
+    },
+    todayIST(),
+  );
+
+  sets.push("priority_score = ?", "priority_updated_at = ?", "updated_at = ?");
+  binds.push(result.score, new Date().toISOString(), new Date().toISOString(), id);
+  await env.DB.prepare(`UPDATE records SET ${sets.join(", ")} WHERE id = ?`).bind(...binds).run();
+  return `priority updated ${id} (${changed.join(", ")}) → score ${result.score} ${result.band}\n${explainPriority(result)}`;
+}
+
+// Memory ids: orbit-mem-NNNN (counters key 'mem').
+async function saveMemory(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const kind = a.kind;
+  if (kind !== "fact" && kind !== "assumption" && kind !== "suggestion") return "error: kind must be fact/assumption/suggestion";
+  const content = String(a.content ?? "").trim();
+  if (!content) return "error: content required";
+  if (content.length > 500) return "error: content too long (max 500)";
+  const id = await nextId(env.DB, "mem");
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("INSERT INTO memory (id, kind, content, status, source, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?, ?)")
+    .bind(id, kind, content, source, now, now)
+    .run();
+  return `memory saved ${id} [${kind}]`;
+}
+
+async function correctMemory(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  const content = String(a.content ?? "").trim();
+  if (!content) return "error: content required";
+  const row = await env.DB.prepare("SELECT content, status FROM memory WHERE id = ?").bind(id).first<{ content: string; status: string }>();
+  if (!row) return `error: no memory ${id}`;
+  if (row.status === "deleted") return `error: ${id} is deleted`;
+  await env.DB
+    .prepare("UPDATE memory SET content = ?, corrected_from = ?, updated_at = ? WHERE id = ?")
+    .bind(content, row.content, new Date().toISOString(), id)
+    .run();
+  return `memory ${id} corrected (was: ${row.content.slice(0, 80)})`;
+}
+
+async function deleteMemory(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  const row = await env.DB.prepare("SELECT status FROM memory WHERE id = ?").bind(id).first<{ status: string }>();
+  if (!row) return `error: no memory ${id}`;
+  if (row.status === "deleted") return `memory ${id} already deleted`;
+  await env.DB.prepare("UPDATE memory SET status = 'deleted', updated_at = ? WHERE id = ?").bind(new Date().toISOString(), id).run();
+  return `memory ${id} deleted`;
+}
+
+async function listMemory(env: Env, a: Record<string, unknown>): Promise<string> {
+  const kind = a.kind ? String(a.kind) : null;
+  const rows = kind
+    ? await env.DB
+        .prepare("SELECT id, kind, content FROM memory WHERE status = 'active' AND kind = ? ORDER BY updated_at DESC LIMIT 30")
+        .bind(kind)
+        .all<{ id: string; kind: string; content: string }>()
+    : await env.DB
+        .prepare("SELECT id, kind, content FROM memory WHERE status = 'active' ORDER BY kind, updated_at DESC LIMIT 30")
+        .all<{ id: string; kind: string; content: string }>();
+  const list = rows.results ?? [];
+  if (!list.length) return "(memory empty)";
+  return list.map((r) => `${r.id} [${r.kind}] ${r.content}`).join("\n");
+}
+
+async function logDecision(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const decision = String(a.decision ?? "").trim();
+  if (!decision) return "error: decision required";
+  if (decision.length > 500) return "error: decision too long";
+  const reviewOn = a.review_on != null ? (isValidDate(a.review_on) ? String(a.review_on) : null) : null;
+  if (a.review_on != null && !reviewOn) return "error: review_on must be YYYY-MM-DD";
+  const id = await nextId(env.DB, "dec");
+  await env.DB
+    .prepare(
+      `INSERT INTO decisions (id, decided_on, decision, rationale, expected, review_on, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      todayIST(),
+      decision,
+      a.rationale ? String(a.rationale).slice(0, 500) : null,
+      a.expected ? String(a.expected).slice(0, 500) : null,
+      reviewOn,
+      source,
+      new Date().toISOString(),
+    )
+    .run();
+  return `decision logged ${id}${reviewOn ? ` (review ${reviewOn})` : ""}`;
+}
+
+async function resolveDecision(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.id ?? "");
+  const outcome = String(a.outcome ?? "").trim();
+  if (!outcome) return "error: outcome required";
+  const row = await env.DB.prepare("SELECT id FROM decisions WHERE id = ?").bind(id).first();
+  if (!row) return `error: no decision ${id}`;
+  await env.DB
+    .prepare("UPDATE decisions SET outcome = ?, reviewed_at = ? WHERE id = ?")
+    .bind(outcome, new Date().toISOString(), id)
+    .run();
+  return `decision ${id} marked reviewed`;
+}
+
+// ---------- History ----------
+
+async function loadHistory(db: D1Database, chatId: number) {
+  const rows = await db
+    .prepare("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?")
+    .bind(chatId, HISTORY_LIMIT)
+    .all<{ role: "user" | "assistant"; content: string }>();
+  return (rows.results ?? []).reverse().map((r) => ({ role: r.role, content: r.content }));
+}
+
+async function pushMessage(db: D1Database, chatId: number, role: "user" | "assistant", content: string) {
+  await db
+    .prepare("INSERT INTO messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)")
+    .bind(chatId, role, content, new Date().toISOString())
+    .run();
+  // trim to the newest HISTORY_LIMIT*2 rows
+  await db
+    .prepare(
+      `DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
+         SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?
+       )`,
+    )
+    .bind(chatId, chatId, HISTORY_LIMIT * 2)
+    .run();
+}
+
+// ---------- LLM ----------
+
+interface ToolCall { id: string; function: { name: string; arguments: string } }
+interface ChatResp {
+  choices: { message: { content?: string; tool_calls?: ToolCall[] } }[];
+  error?: { message: string };
+}
+
+const LLM_DAILY_DEFAULT = 45; // OpenRouter free tier: 50 req/day — leave headroom
+
+function llmDailyLimit(env: Env): number {
+  const n = Number(env.LLM_DAILY_LIMIT);
+  return Number.isFinite(n) && n > 0 ? n : LLM_DAILY_DEFAULT;
+}
+
+async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promise<ChatResp> {
+  // Try primary then fallback explicitly. OpenRouter's models[] routing only
+  // covers HTTP errors — a reasoning model returning content=null (HTTP 200)
+  // never triggers it, so we retry on the fallback ourselves.
+  const attempts = [env.MODEL_PRIMARY, env.MODEL_FALLBACK];
+  let lastErr: unknown;
+  // Hard daily ceiling (threat T10): voice multiplies LLM calls, so we stop
+  // deterministically with a user-visible message instead of burning into
+  // OpenRouter 429s. Day key is UTC — matches the quota reset at 00:00 UTC.
+  // Every attempt counts as one request (each one is an HTTP call).
+  const dayKey = `llm:${new Date().toISOString().slice(0, 10)}`;
+  const limit = llmDailyLimit(env);
+  for (const model of attempts) {
+    const used = await env.DB
+      .prepare(
+        "INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
+      )
+      .bind(dayKey)
+      .first<{ value: number }>();
+    if ((used?.value ?? 1) > limit) throw new Error("LLM_DAILY_LIMIT");
+    const body = {
+      model,
+      messages,
+      ...(tools ? { tools } : {}),
+      max_tokens: MAX_TOKENS,
+    };
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 429) throw new Error("QUOTA");
+    if (!res.ok) {
+      lastErr = new Error(`openrouter ${res.status} for ${model}: ${await res.text()}`);
+      continue;
+    }
+    const data = (await res.json()) as ChatResp;
+    const msg = data.choices?.[0]?.message;
+    if (data.choices?.length && !msg?.content && !msg?.tool_calls) {
+      lastErr = new Error(
+        `empty content from ${model} (finish_reason=${(data.choices[0] as { finish_reason?: string }).finish_reason})`,
+      );
+      continue;
+    }
+    return data;
+  }
+  throw lastErr;
+}
+
+function toolResult(id: string, name: string, output: string) {
+  console.log(`tool ${name} -> ${output.slice(0, 400)}`);
+  return { role: "tool", tool_call_id: id, name, content: output };
+}
+
+// ---------- Main message handler ----------
+
+async function handleMessage(env: Env, chatId: number, userId: number, text: string): Promise<void> {
+  const source = `telegram:${userId}`;
+  await env.DB
+    .prepare("INSERT INTO meta (key, value) VALUES ('home_chat', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+    .bind(String(chatId), String(chatId))
+    .run();
+
+  const trimmed = text.trim();
+
+  if (trimmed === "/start") {
+    await sendText(
+      env,
+      chatId,
+      "ORBIT online. Tell me facts to capture, ask what's in the store, or give me a deadline with an explicit date.",
+    );
+    return;
+  }
+
+  if (trimmed === "/export") {
+    const rows = await listRecords(env.DB, undefined, undefined, 50);
+    const plans = await env.DB
+      .prepare("SELECT id, date, version, status, reason FROM plans ORDER BY date DESC, version DESC LIMIT 15")
+      .all<{ id: string; date: string; version: number; status: string; reason: string | null }>();
+    const planLines = (plans.results ?? [])
+      .map((p) => `${p.date} v${p.version} [${p.status}] (${p.id})${p.reason ? ` — ${p.reason}` : ""}`)
+      .join("\n");
+    const md = `# ORBIT export (${todayIST()})\n\n## Records\n${fmtRows(rows)}\n\n## Plans\n${planLines || "(none yet)"}`;
+    await sendText(env, chatId, md);
+    return;
+  }
+
+  if (trimmed === "/interests") {
+    const rows = await env.DB
+      .prepare("SELECT topic, count, last_seen FROM interests ORDER BY count DESC, last_seen DESC LIMIT 20")
+      .all<{ topic: string; count: number; last_seen: string }>();
+    const list = rows.results ?? [];
+    const md = list.length
+      ? list.map((r) => `${r.topic} — asked ${r.count}× (last ${r.last_seen.slice(0, 10)})`).join("\n")
+      : "(no interests tracked yet — ask me to research something)";
+    await sendText(env, chatId, `Tracked interests:\n\n${md}`);
+    return;
+  }
+
+  if (trimmed === "/schedule") {
+    await sendText(env, chatId, await scheduleOverview(env));
+    return;
+  }
+
+  if (trimmed === "/plan") {
+    await sendText(env, chatId, await planViewFor(env, todayIST()));
+    return;
+  }
+
+  if (trimmed === "/mission") {
+    const { text, markup } = await missionViewFor(env);
+    await sendText(env, chatId, text, markup);
+    return;
+  }
+
+  if (trimmed === "/stats") {
+    await sendText(env, chatId, await statsView(env));
+    return;
+  }
+
+  // ---------- Mission Control commands (Phases 2-5) — all deterministic ----------
+
+  if (trimmed === "/focus" || trimmed === "/status" || trimmed === "/today" || trimmed === "/week" || trimmed === "/projects") {
+    const view = await missionControlView(env, trimmed.slice(1));
+    const markup =
+      trimmed === "/status" || trimmed === "/today"
+        ? { inline_keyboard: [[{ text: "↻ Refresh", callback_data: `refresh:${trimmed.slice(1)}` }]] }
+        : undefined;
+    await sendText(env, chatId, view, markup);
+    return;
+  }
+
+  if (trimmed === "/memory") {
+    await sendText(env, chatId, await memoryOverview(env));
+    return;
+  }
+
+  if (trimmed === "/review") {
+    await sendText(env, chatId, await reviewOverview(env));
+    return;
+  }
+
+  if (trimmed === "/discover") {
+    const res = await runDiscovery(env);
+    if (res.startsWith("skipped")) {
+      const last = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_discovery'").first<{ value: string }>();
+      await sendText(env, chatId, last ? `Discovery already ran today — here it is again:\n\n${last.value}` : res);
+    }
+    return;
+  }
+
+  // ---------- Device/task commands (ORBIT 4.0 Phase 2) — deterministic ----------
+
+  if (trimmed === "/tasks") {
+    const rows = await env.DB
+      .prepare(
+        "SELECT id, action, category, status, reason, created_at, expires_at, error FROM tasks ORDER BY created_at DESC LIMIT 15",
+      )
+      .all<{
+        id: string; action: string; category: "READ" | "PREPARE" | "EXECUTE" | "SENSITIVE";
+        status: TaskStatus; reason: string | null; created_at: string; expires_at: string; error: string | null;
+      }>();
+    await sendText(env, chatId, formatTaskList(rows.results ?? []));
+    return;
+  }
+
+  if (trimmed.startsWith("/task ")) {
+    await sendText(env, chatId, await taskLine(env, trimmed.slice(6).trim()));
+    return;
+  }
+
+  if (trimmed.startsWith("/approve ") || trimmed.startsWith("/deny ")) {
+    const isApprove = trimmed.startsWith("/approve ");
+    const taskId = trimmed.slice(isApprove ? 9 : 5).trim();
+    const res = await decideApproval(env, taskId, isApprove ? "approved" : "denied", `telegram:${userId}`);
+    await sendText(env, chatId, res.message);
+    // If approved and a device exists, note the handoff.
+    return;
+  }
+
+  if (trimmed === "/estop" || trimmed.startsWith("/estop ")) {
+    const arg = trimmed.slice(6).trim().toLowerCase();
+    const current = await getEstop(env);
+    if (arg === "on" || arg === "off") {
+      const next: EstopState =
+        arg === "on"
+          ? { active: true, since: new Date().toISOString(), by: `telegram:${userId}` }
+          : { active: false };
+      await setEstop(env, next);
+      await audit(env, `telegram:${userId}`, arg === "on" ? "estop_on" : "estop_off");
+      if (arg === "on") {
+        // Cancel everything in flight — stop means stop.
+        const inflight = await env.DB
+          .prepare("UPDATE tasks SET status = 'CANCELLED', error = 'emergency stop', updated_at = ? WHERE status IN ('QUEUED','RUNNING','VERIFYING','WAITING_FOR_DEVICE') RETURNING id")
+          .bind(new Date().toISOString())
+          .all<{ id: string }>();
+        for (const t of inflight.results ?? []) {
+          await audit(env, `telegram:${userId}`, "task_cancelled", t.id, undefined, "estop");
+        }
+        await sendText(env, chatId, `🛑 EMERGENCY STOP ON — ${inflight.results?.length ?? 0} queued/running task(s) cancelled. Nothing will claim or run until /estop off.`);
+      } else {
+        await sendText(env, chatId, "✅ Emergency stop lifted — devices may claim tasks again.");
+      }
+    } else {
+      await sendText(
+        env,
+        chatId,
+        current.active
+          ? `🛑 Emergency stop is ON${current.since ? ` since ${current.since}` : ""}${current.by ? ` (by ${current.by})` : ""}. All dispatch paused. /estop off to resume.`
+          : "Emergency stop is off. /estop on to halt all device work immediately.",
+      );
+    }
+    return;
+  }
+
+  if (trimmed === "/devices") {
+    const rows = await env.DB
+      .prepare("SELECT id, name, status, platform, paired_at, last_seen_at FROM devices ORDER BY paired_at DESC")
+      .all<{ id: string; name: string; status: string; platform: string | null; paired_at: string; last_seen_at: string | null }>();
+    const list = rows.results ?? [];
+    const estop = await getEstop(env);
+    const md = list.length
+      ? list.map((d) => `${d.id} · ${d.name} [${d.status}] ${d.platform ?? "?"} — last seen ${d.last_seen_at ?? "never"}`).join("\n")
+      : "No devices paired. Use /pair <name> to start.";
+    await sendText(env, chatId, `Devices:\n${md}\n\nDispatch: ${estop.active ? "🛑 ESTOP ACTIVE" : "normal"} · ${list.filter((d) => d.status === "active").length} active`);
+    return;
+  }
+
+  if (trimmed.startsWith("/pair")) {
+    const name = trimmed.slice(5).trim() || "desktop";
+    if (!/^[a-zA-Z0-9 _-]{1,32}$/.test(name)) {
+      await sendText(env, chatId, "Device name: letters/digits/space/_/- only, max 32 chars. Example: /pair laptop");
+      return;
+    }
+    const code = generatePairingCode();
+    const payload = JSON.stringify({ code, name, by: `telegram:${userId}`, created: new Date().toISOString() });
+    await env.DB
+      .prepare("INSERT INTO meta (key, value) VALUES ('pairing', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+      .bind(payload, payload)
+      .run();
+    await audit(env, `telegram:${userId}`, "pairing_code_issued", undefined, undefined, name);
+    await sendText(
+      env,
+      chatId,
+      `Pairing code for "${name}": ${code}\n\nOn the device, run:\n  node orbit-v5/desktop/dist/index.js pair --server https://orbit-bot.aaravdevs.workers.dev --code ${code}\n\nCode expires in 10 minutes and is single-use.`,
+    );
+    return;
+  }
+
+  if (trimmed.startsWith("/revoke ")) {
+    const devId = trimmed.slice(8).trim();
+    const res = await env.DB
+      .prepare("UPDATE devices SET status = 'revoked' WHERE id = ? AND status = 'active'")
+      .bind(devId)
+      .run();
+    if (res.meta.changes > 0) {
+      await env.DB
+        .prepare("UPDATE tasks SET status = 'CANCELLED', error = 'device revoked', updated_at = ? WHERE device_id = ? AND status IN ('QUEUED','RUNNING','VERIFYING','WAITING_FOR_DEVICE')")
+        .bind(new Date().toISOString(), devId)
+        .run();
+      await audit(env, `telegram:${userId}`, "device_revoked", undefined, devId);
+      await sendText(env, chatId, `Revoked ${devId} — its token is dead and its queued work cancelled.`);
+    } else {
+      await sendText(env, chatId, `No active device ${devId}. See /devices.`);
+    }
+    return;
+  }
+
+  // ---------- Watchtower commands (ORBIT 4.0 Phase 4) — deterministic ----------
+
+  if (trimmed === "/watch" || trimmed.startsWith("/watch ")) {
+    const cmd = parseWatchCommand(trimmed);
+    if (cmd.cmd === "help") {
+      await sendText(
+        env,
+        chatId,
+        "Watchtower — monitor external sources, get one alert per real change:\n" +
+          "  /watch url <page-url> [every_m] — page content changed\n" +
+          "  /watch gh <owner/repo> [release|commit] — new release/commit\n" +
+          "  /watch price <url> [max-price] — structured price changed (or dropped below max)\n" +
+          "Manage:\n" +
+          "  /watch list · /watch test <id> · /watch pause|resume <id> · /watch del <id>\n" +
+          "  /watch set <id> cooldown=<m> every=<m>   (cooldown default 60m, every min 15m)\n" +
+          "First check records a baseline silently; alerts start on the first real change.",
+      );
+      return;
+    }
+    if (cmd.cmd === "list") {
+      const rows = await env.DB
+        .prepare(
+          "SELECT id, type, target, status, interval_m, last_check_at, last_alert_at, fail_streak FROM monitors ORDER BY created_at DESC LIMIT 30",
+        )
+        .all<WatchListRow>();
+      await sendText(env, chatId, formatWatchList(rows.results ?? [], Date.now()));
+      return;
+    }
+    if (cmd.cmd === "create") {
+      let target = cmd.target;
+      if (cmd.mtype !== "github") {
+        const v = validateUrl(target);
+        if (!v.ok) {
+          await sendText(env, chatId, `Refused: ${v.error}\nMonitors only accept public http/https URLs (SSRF guard).`);
+          return;
+        }
+        target = v.url.toString();
+      }
+      const id = await nextId(env.DB, "mon");
+      const config: MonitorConfig = {};
+      if (cmd.opts.mode) config.mode = cmd.opts.mode;
+      if (cmd.opts.threshold !== undefined) config.threshold = cmd.opts.threshold;
+      const every = cmd.opts.every ?? 60;
+      const nowIso = new Date().toISOString();
+      await env.DB
+        .prepare(
+          "INSERT INTO monitors (id, chat_id, type, target, config_json, status, interval_m, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+        )
+        .bind(id, chatId, cmd.mtype, target, JSON.stringify(config), every, nowIso, nowIso)
+        .run();
+      await audit(env, `telegram:${userId}`, "watch_created", undefined, id, `${cmd.mtype} ${target}`);
+      await sendText(
+        env,
+        chatId,
+        `Created ${id} — ${cmd.mtype} monitor, every ${every}m.\n` +
+          `Target: ${target}\n` +
+          `The first check records a baseline silently; you'll get exactly one alert per real change ` +
+          `(cooldown ${DEFAULT_COOLDOWN_M}m). Test it now: /watch test ${id}`,
+      );
+      return;
+    }
+    if (cmd.cmd === "test") {
+      const m = await env.DB.prepare("SELECT * FROM monitors WHERE id = ?").bind(cmd.id).first<MonitorRow>();
+      if (!m) {
+        await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
+        return;
+      }
+      const res = await runOneMonitorCheck(env, m, Date.now(), WATCH_DEPS);
+      await sendText(env, chatId, `test ${m.id}: ${res.report}`);
+      return;
+    }
+    if (cmd.cmd === "pause" || cmd.cmd === "resume") {
+      const toStatus = cmd.cmd === "pause" ? "paused" : "active";
+      const res = await env.DB
+        .prepare(
+          cmd.cmd === "pause"
+            ? "UPDATE monitors SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'active'"
+            : "UPDATE monitors SET status = 'active', last_check_at = NULL, updated_at = ? WHERE id = ? AND status = 'paused'",
+        )
+        .bind(new Date().toISOString(), cmd.id)
+        .run();
+      if (res.meta.changes > 0) {
+        await audit(env, `telegram:${userId}`, `watch_${cmd.cmd}`, undefined, cmd.id);
+        await sendText(
+          env,
+          chatId,
+          cmd.cmd === "pause" ? `Paused ${cmd.id} — no more checks until /watch resume.` : `Resumed ${cmd.id} — it will check on the next sweep.`,
+        );
+      } else {
+        await sendText(env, chatId, `${cmd.id} is already ${toStatus} — see /watch list.`);
+      }
+      return;
+    }
+    if (cmd.cmd === "del") {
+      const res = await env.DB.prepare("DELETE FROM monitors WHERE id = ?").bind(cmd.id).run();
+      if (res.meta.changes > 0) {
+        await env.DB.prepare("DELETE FROM watch_runs WHERE monitor_id = ?").bind(cmd.id).run();
+        await audit(env, `telegram:${userId}`, "watch_deleted", undefined, cmd.id);
+        await sendText(env, chatId, `Deleted ${cmd.id} (and its check history).`);
+      } else {
+        await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
+      }
+      return;
+    }
+    if (cmd.cmd === "set") {
+      const m = await env.DB.prepare("SELECT id, config_json, interval_m FROM monitors WHERE id = ?").bind(cmd.id).first<{
+        id: string;
+        config_json: string;
+        interval_m: number;
+      }>();
+      if (!m) {
+        await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
+        return;
+      }
+      let config: MonitorConfig = {};
+      try {
+        config = JSON.parse(m.config_json || "{}") as MonitorConfig;
+      } catch { /* start fresh */ }
+      const changes: string[] = [];
+      if (cmd.cooldown_m !== undefined) {
+        config.cooldown_m = cmd.cooldown_m;
+        changes.push(`cooldown=${cmd.cooldown_m}m`);
+      }
+      let interval = m.interval_m;
+      if (cmd.every !== undefined) {
+        interval = cmd.every;
+        changes.push(`every=${cmd.every}m`);
+      }
+      await env.DB
+        .prepare("UPDATE monitors SET config_json = ?, interval_m = ?, updated_at = ? WHERE id = ?")
+        .bind(JSON.stringify(config), interval, new Date().toISOString(), cmd.id)
+        .run();
+      await audit(env, `telegram:${userId}`, "watch_set", undefined, cmd.id, changes.join(" "));
+      await sendText(env, chatId, `Updated ${cmd.id}: ${changes.join(", ")}.`);
+      return;
+    }
+    // cmd.cmd === "error"
+    await sendText(env, chatId, cmd.error);
+    return;
+  }
+
+  // ---------- Automation commands (ORBIT 4.0 Phase 5) — deterministic ----------
+
+  if (trimmed === "/auto" || trimmed.startsWith("/auto ")) {
+    const cmd = parseAutoCommand(trimmed);
+    const now = Date.now();
+
+    if (cmd.cmd === "help") {
+      await sendText(env, chatId, formatAutoHelp());
+      return;
+    }
+
+    if (cmd.cmd === "runs") {
+      const rows = await env.DB
+        .prepare(
+          "SELECT id, kind, target, status, conclusion, dispatched_at FROM automation_runs ORDER BY dispatched_at DESC LIMIT 10",
+        )
+        .all<AutoListRow>();
+      await sendText(env, chatId, formatAutoRuns(rows.results ?? [], now));
+      return;
+    }
+
+    if (cmd.cmd === "gh_list") {
+      if (!env.GITHUB_TOKEN) {
+        await sendText(env, chatId, "GitHub not configured — set the GITHUB_TOKEN secret (repo-scoped, Actions read/write).");
+        return;
+      }
+      try {
+        const res = await githubFetch(env, buildWorkflowsListUrl(ghRepo(env)));
+        const body = (await res.json()) as { workflows?: Array<{ path: string; state: string; name: string }> };
+        const active = (body.workflows ?? []).filter((w) => w.state === "active" && /^[\w.-]+\.ya?ml$/.test(w.path)).slice(0, 15);
+        if (!active.length) {
+          await sendText(env, chatId, `No active workflows in ${ghRepo(env)} — add one with an on: workflow_dispatch trigger.`);
+          return;
+        }
+        const lines = active.map((w) => `  ${w.path} — ${w.name}`);
+        await sendText(
+          env,
+          chatId,
+          `Workflows in ${ghRepo(env)}:\n${lines.join("\n")}\n\nDispatch: /auto gh <file> [ref] [key=value…]`,
+        );
+      } catch (e) {
+        await sendText(env, chatId, `GitHub list failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return;
+    }
+
+    if (cmd.cmd === "gh" || cmd.cmd === "gh_event") {
+      if (!env.GITHUB_TOKEN) {
+        await sendText(env, chatId, "GitHub not configured — set the GITHUB_TOKEN secret (repo-scoped, Actions read/write).");
+        return;
+      }
+      const kind: AutoKind = cmd.cmd === "gh" ? "github" : "github_event";
+      const target = cmd.cmd === "gh" ? cmd.file : cmd.event;
+      // Idempotency/anti-spam: one open run per target.
+      const inflight = await env.DB
+        .prepare("SELECT id FROM automation_runs WHERE kind = ? AND target = ? AND status IN ('DISPATCHED','RUNNING') LIMIT 1")
+        .bind(kind, target)
+        .first<{ id: string }>();
+      if (inflight) {
+        await sendText(env, chatId, `${target} already has an open run — ${inflight.id}. See /auto runs.`);
+        return;
+      }
+
+      const id = await nextId(env.DB, "auto-run");
+      const req = cmd.cmd === "gh"
+        ? buildWorkflowDispatch(ghRepo(env), cmd.file, cmd.ref, cmd.inputs)
+        : buildRepositoryDispatch(ghRepo(env), cmd.event, cmd.payload);
+      const requestJson = JSON.stringify(cmd.cmd === "gh" ? { ref: cmd.ref, inputs: cmd.inputs } : { event_type: cmd.event, client_payload: cmd.payload });
+      const run = await insertAutoRun(env, {
+        id,
+        kind,
+        target,
+        status: "DISPATCHED",
+        request_json: requestJson,
+        chat_id: chatId,
+        requested_by: `telegram:${userId}`,
+        dispatched_at: new Date().toISOString(),
+        detail: "dispatch request sent",
+      });
+
+      try {
+        const res = await githubFetch(env, req.url, req.init);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`); // githubFetch already read the reason
+        await sendText(env, chatId, formatAutoDispatched(run));
+        await audit(env, `telegram:${userId}`, "auto_dispatched", undefined, id, `${kind} ${target}`);
+      } catch (e) {
+        await finishAutoRun(env, run, "FAILED", "dispatch_error", `dispatch rejected: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return;
+    }
+
+    if (cmd.cmd === "n8n") {
+      if (!env.N8N_WEBHOOK_BASE || !env.N8N_WEBHOOK_TOKEN) {
+        await sendText(
+          env,
+          chatId,
+          "n8n not configured — set secrets N8N_WEBHOOK_BASE (https://your-n8n-host) and N8N_WEBHOOK_TOKEN (header token the workflow expects).",
+        );
+        return;
+      }
+      const inflight = await env.DB
+        .prepare("SELECT id FROM automation_runs WHERE kind = 'n8n' AND target = ? AND status IN ('DISPATCHED','RUNNING') LIMIT 1")
+        .bind(cmd.path)
+        .first<{ id: string }>();
+      if (inflight) {
+        await sendText(env, chatId, `webhook ${cmd.path} already has an open run — ${inflight.id}. See /auto runs.`);
+        return;
+      }
+
+      const id = await nextId(env.DB, "auto-run");
+      const body = buildN8nBody(id, cmd.payload);
+      const run = await insertAutoRun(env, {
+        id,
+        kind: "n8n",
+        target: cmd.path,
+        status: "DISPATCHED",
+        request_json: body,
+        chat_id: chatId,
+        requested_by: `telegram:${userId}`,
+        dispatched_at: new Date().toISOString(),
+        detail: "awaiting n8n callback",
+      });
+
+      try {
+        const { res } = await fetchGuarded(
+          buildN8nUrl(env.N8N_WEBHOOK_BASE, cmd.path),
+          WATCH_DEPS,
+          { method: "POST", headers: n8nHeaders(env.N8N_WEBHOOK_TOKEN, id), body, signal: AbortSignal.timeout(20_000) },
+        );
+        const text = await res.text();
+        // Redact the shared token before anything from the response is stored.
+        const clean = text.split(env.N8N_WEBHOOK_TOKEN).join("***").slice(0, 200);
+        if (!res.ok) {
+          await finishAutoRun(env, run, "FAILED", `http_${res.status}`, `webhook rejected: ${clean}`);
+          return;
+        }
+        // If the receiver echoes the request (httpbin-style), summarize the
+        // wire contract instead of storing a blind slice of JSON.
+        let summary = clean;
+        try {
+          const echoed = JSON.parse(text) as { headers?: Record<string, string>; data?: string };
+          if (echoed.headers) {
+            const lower = new Map(Object.entries(echoed.headers).map(([k, v]) => [k.toLowerCase(), v]));
+            summary =
+              `auth header ${lower.has("x-orbit-token") ? "present" : "MISSING"}, ` +
+              `run header ${lower.get("x-orbit-run") ?? "MISSING"}, ` +
+              `body carries run id: ${typeof echoed.data === "string" && echoed.data.includes(id)}`;
+          }
+        } catch { /* non-JSON response (e.g. real n8n) → keep the slice */ }
+        await env.DB
+          .prepare("UPDATE automation_runs SET detail = ?, updated_at = ? WHERE id = ?")
+          .bind(`webhook accepted (HTTP ${res.status}): ${summary}`, new Date().toISOString(), id)
+          .run();
+        await sendText(env, chatId, formatAutoDispatched(run));
+        await audit(env, `telegram:${userId}`, "auto_dispatched", undefined, id, `n8n ${cmd.path}`);
+      } catch (e) {
+        await finishAutoRun(env, run, "FAILED", "dispatch_error", `trigger failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      return;
+    }
+
+    if (cmd.cmd === "detail") {
+      const run = await env.DB
+        .prepare(
+          "SELECT id, kind, target, external_id, status, conclusion, request_json, detail, chat_id, requested_by, dispatched_at, finished_at, updated_at FROM automation_runs WHERE id = ?",
+        )
+        .bind(cmd.id)
+        .first<AutoRunRow>();
+      if (!run) {
+        await sendText(env, chatId, `No run ${cmd.id} — see /auto runs.`);
+        return;
+      }
+      let live: string | undefined;
+      if ((run.status === "DISPATCHED" || run.status === "RUNNING") && run.kind !== "n8n") {
+        try {
+          const r = await refreshGithubRun(env, run, now);
+          live = r.line;
+          console.log(`auto-refresh ${cmd.id}: finished=${r.finished} line=${r.line}`);
+          if (r.finished) return; // terminal transition → finishAutoRun already notified
+        } catch (e) {
+          live = `refresh failed: ${e instanceof Error ? e.message : String(e)}`;
+          console.log(`auto-refresh ${cmd.id} FAILED: ${live}`);
+        }
+      } else if (run.status === "DISPATCHED" && run.kind === "n8n") {
+        live = runTimedOut(run.dispatched_at, now)
+          ? "past the 6h confirmation window — will be failed on the next sweep"
+          : "awaiting n8n callback";
+      }
+      const fresh = await env.DB
+        .prepare(
+          "SELECT id, kind, target, external_id, status, conclusion, request_json, detail, chat_id, requested_by, dispatched_at, finished_at, updated_at FROM automation_runs WHERE id = ?",
+        )
+        .bind(cmd.id)
+        .first<AutoRunRow>();
+      await sendText(env, chatId, formatAutoDetail(fresh ?? run, now, live));
+      return;
+    }
+
+    // cmd.cmd === "error"
+    await sendText(env, chatId, cmd.error);
+    return;
+  }
+
+  await pushMessage(env.DB, chatId, "user", trimmed);
+  const history = await loadHistory(env.DB, chatId);
+
+  const messages: unknown[] = [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...history,
+    { role: "system", content: `Active user id: ${userId}. Source for saves: ${source}. Today: ${todayIST()} (Asia/Kolkata).` },
+  ];
+
+  let finalText = "";
+  try {
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      const resp = await callLLM(env, messages, TOOLS);
+      const msg = resp.choices?.[0]?.message;
+      if (!msg) throw new Error("empty response");
+
+      if (msg.tool_calls?.length) {
+        messages.push({ role: "assistant", content: msg.content ?? "", tool_calls: msg.tool_calls });
+        for (const call of msg.tool_calls) {
+          let output = "";
+          try {
+            const args = JSON.parse(call.function.arguments || "{}");
+            if (call.function.name === "save_record") {
+              const id = await saveRecord(env, args.kind as RecordKind, args.body, source, args.project, args.due_date, args.category as string | undefined, args.basis as string | undefined);
+              output = `saved as ${id}`;
+            } else if (call.function.name === "search_records") {
+              output = fmtRows(await searchRecords(env.DB, args.query, args.kind));
+            } else if (call.function.name === "list_records") {
+              output = fmtRows(await listRecords(env.DB, args.kind, args.status, args.limit));
+            } else if (call.function.name === "log_interest") {
+              const topic = String(args.topic ?? "").trim().slice(0, 80);
+              if (!topic) {
+                output = "error: empty topic";
+              } else {
+                await env.DB
+                  .prepare(
+                    `INSERT INTO interests (topic, count, last_seen) VALUES (?, 1, ?)
+                     ON CONFLICT(topic) DO UPDATE SET count = count + 1, last_seen = excluded.last_seen`,
+                  )
+                  .bind(topic, new Date().toISOString())
+                  .run();
+                output = `interest tallied: ${topic}`;
+              }
+            } else if (call.function.name === "fetch_url") {
+              output = await fetchUrlText(String(args.url ?? ""));
+            } else if (call.function.name === "save_schedule") {
+              output = await saveSchedule(env, args, source);
+            } else if (call.function.name === "update_schedule") {
+              output = await updateSchedule(env, args);
+            } else if (call.function.name === "search_schedules") {
+              output = await searchSchedules(env.DB, String(args.query ?? ""));
+            } else if (call.function.name === "add_exception") {
+              output = await addException(env, args, source);
+            } else if (call.function.name === "set_mode") {
+              output = await setMode(env, args, source);
+            } else if (call.function.name === "set_priority") {
+              output = await setPriority(env, args);
+            } else if (call.function.name === "save_memory") {
+              output = await saveMemory(env, args, source);
+            } else if (call.function.name === "correct_memory") {
+              output = await correctMemory(env, args);
+            } else if (call.function.name === "delete_memory") {
+              output = await deleteMemory(env, args);
+            } else if (call.function.name === "list_memory") {
+              output = await listMemory(env, args);
+            } else if (call.function.name === "log_decision") {
+              output = await logDecision(env, args, source);
+            } else if (call.function.name === "resolve_decision") {
+              output = await resolveDecision(env, args);
+            } else if (call.function.name === "fetch_rss") {
+              const r = await fetchRss(String(args.url ?? ""), Number(args.limit) || 8);
+              output = r.text;
+            } else if (call.function.name === "github_lookup") {
+              const r = await githubLookup(String(args.repo ?? ""));
+              output = r.text;
+            } else if (call.function.name === "plan_day") {
+              output = await planDay(env, args, source);
+            } else if (call.function.name === "get_plan") {
+              const d = args.date == null ? todayIST() : String(args.date);
+              output = isValidDate(d) ? await planViewFor(env, d) : "error: date must be YYYY-MM-DD";
+            } else if (call.function.name === "update_plan_item") {
+              output = await updatePlanItem(env, args);
+            } else if (call.function.name === "add_milestone") {
+              output = await addMilestone(env, args);
+            } else if (call.function.name === "update_milestone") {
+              output = await updateMilestone(env, args);
+            } else if (call.function.name === "project_detail") {
+              output = await projectDetail(env, String(args.project_id ?? ""));
+            } else if (call.function.name === "set_record_status") {
+              output = await setRecordStatus(env, args);
+            } else if (call.function.name === "request_task") {
+              const res = await createTask(
+                env,
+                { action: String(args.action ?? ""), params: (args.params as Record<string, unknown>) ?? {} },
+                `model:${userId}`,
+                chatId,
+                typeof args.reason === "string" ? args.reason.slice(0, 300) : undefined,
+              );
+              if (!res.ok) {
+                output = `error: ${res.error}`;
+              } else {
+                // Approval notice is sent as a separate message below the reply.
+                if (res.approval) {
+                  await pushMessage(env.DB, chatId, "assistant", res.approval);
+                  await sendText(env, chatId, res.approval);
+                }
+                output = `task ${res.task_id} created with status ${res.status}. Do not claim it succeeded — the user checks /tasks.`;
+              }
+            } else if (call.function.name === "get_task") {
+              output = await taskLine(env, String(args.task_id ?? ""));
+            } else {
+              output = `unknown tool ${call.function.name}`;
+            }
+          } catch (e) {
+            output = `error: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          messages.push(toolResult(call.id, call.function.name, output));
+        }
+        continue;
+      }
+
+      finalText = (msg.content ?? "").trim();
+      break;
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message === "QUOTA") {
+      finalText =
+        "Daily free-model quota is used up (OpenRouter free tier: 50 requests/day). It resets at 00:00 UTC — try again then.";
+    } else if (e instanceof Error && e.message === "LLM_DAILY_LIMIT") {
+      finalText = `Reached today's LLM budget (${llmDailyLimit(env)} requests). It resets at 00:00 UTC — deterministic commands (/plan, /mission, /stats, /today, /projects) still work until then.`;
+    } else {
+      console.error("llm error", e);
+      finalText = "Hit an error processing that — try again in a moment.";
+    }
+  }
+
+  if (!finalText) finalText = "(no response — try rephrasing)";
+  await pushMessage(env.DB, chatId, "assistant", finalText);
+  await sendText(env, chatId, finalText);
+}
+
+// ---------- Voice notes (ORBIT 4.0 Phase 1) ----------
+//
+// Pipeline: validate → dedup-claim → download → transcribe → feed the
+// EXISTING handleMessage pipeline (same tools, smart capture, clarifications,
+// voice-deadline rule in the prompt). Audio bytes are discarded immediately
+// after transcription — never stored anywhere.
+
+async function insertVoiceNote(
+  env: Env,
+  row: {
+    id: string;
+    message_id: number;
+    chat_id: number;
+    user_id: number;
+    file: VoiceFileRef;
+    status: "queued" | "rejected";
+    error?: string;
+  },
+): Promise<boolean> {
+  const res = await env.DB
+    .prepare(
+      `INSERT INTO voice_notes
+         (id, message_id, chat_id, user_id, file_id, file_unique_id, status,
+          duration_sec, mime, size_bytes, error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(file_unique_id) DO NOTHING`,
+    )
+    .bind(
+      row.id,
+      row.message_id,
+      row.chat_id,
+      row.user_id,
+      row.file.file_id,
+      row.file.file_unique_id,
+      row.status,
+      row.file.duration ?? null,
+      row.file.mime_type ?? null,
+      row.file.file_size ?? null,
+      row.error ?? null,
+      new Date().toISOString(),
+    )
+    .run();
+  return res.meta.changes > 0;
+}
+
+async function updateVoiceNote(
+  db: D1Database,
+  fileUniqueId: string,
+  patch: {
+    status?: "processing" | "done" | "failed";
+    transcript?: string | null;
+    language?: string | null;
+    error?: string | null;
+    processed?: boolean;
+  },
+): Promise<void> {
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  if (patch.status) { sets.push("status = ?"); binds.push(patch.status); }
+  if (patch.transcript !== undefined) { sets.push("transcript = ?"); binds.push(patch.transcript); }
+  if (patch.language !== undefined) { sets.push("language = ?"); binds.push(patch.language); }
+  if (patch.error !== undefined) { sets.push("error = ?"); binds.push(patch.error); }
+  if (patch.processed) sets.push("processed_at = ?");
+  if (!sets.length) return;
+  if (patch.processed) binds.push(new Date().toISOString());
+  binds.push(fileUniqueId);
+  await db
+    .prepare(`UPDATE voice_notes SET ${sets.join(", ")} WHERE file_unique_id = ?`)
+    .bind(...binds)
+    .run();
+}
+
+async function processVoiceNote(
+  env: Env,
+  args: {
+    chatId: number;
+    userId: number;
+    messageId: number;
+    file: VoiceFileRef;
+    senderAllowed: boolean;
+    privateChat: boolean;
+  },
+): Promise<void> {
+  const { chatId, userId, messageId, file, senderAllowed, privateChat } = args;
+
+  // 1. Validate before any network work or DB writes.
+  const v = validateVoiceFile(file, { senderAllowed, privateChat });
+  if (!v.ok) {
+    const reply = rejectionReply(v.reason!, v.detail);
+    if (reply) {
+      // Record the rejection (best effort) so limits stay auditable.
+      await insertVoiceNote(env, {
+        id: await nextId(env.DB, "voice"),
+        message_id: messageId,
+        chat_id: chatId,
+        user_id: userId,
+        file,
+        status: "rejected",
+        error: v.detail ? `${v.reason}: ${v.detail}` : v.reason!,
+      }).catch(() => false);
+      await sendText(env, chatId, reply);
+    }
+    return; // sender/chat rejections are silent — never acknowledge strangers
+  }
+
+  // 2. Dedup: one processing run per file_unique_id (Telegram may redeliver
+  //    webhook updates; the user may also re-send the same recording).
+  const claimed = await insertVoiceNote(env, {
+    id: await nextId(env.DB, "voice"),
+    message_id: messageId,
+    chat_id: chatId,
+    user_id: userId,
+    file,
+    status: "queued",
+  });
+  if (!claimed) return; // duplicate — a run already exists for this file
+  await updateVoiceNote(env.DB, file.file_unique_id, { status: "processing" });
+
+  try {
+    // 3. Download. Telegram file URLs are short-lived and occasionally flake.
+    //    The reported file_size is advisory — the real byte count is checked here.
+    const bytes = await withRetry(async () => {
+      const info = (await tg(env, "getFile", { file_id: file.file_id })) as {
+        result?: { file_path?: string };
+      };
+      const path = info.result?.file_path;
+      if (!path) throw new Error("getFile returned no file_path");
+      const res = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
+      if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) throw new Error("downloaded 0 bytes");
+      if (buf.byteLength > MAX_VOICE_BYTES) throw new Error(`too_large: ${buf.byteLength} bytes`);
+      return buf;
+    }, 2);
+
+    // 4. Transcribe (Workers AI whisper — separate free pool from OpenRouter;
+    //    audio is discarded the moment this returns).
+    const raw = await withRetry(() => createWorkersAiWhisper(env.AI).transcribe(bytes), 2);
+    const outcome = transcriptionOutcome(raw);
+
+    if (!outcome.proceed) {
+      // Empty/noise transcript: fail closed — no LLM call, nothing captured.
+      await updateVoiceNote(env.DB, file.file_unique_id, {
+        status: "failed",
+        error: outcome.detail,
+        processed: true,
+      });
+      await sendText(env, chatId, outcome.reply);
+      return;
+    }
+
+    await updateVoiceNote(env.DB, file.file_unique_id, {
+      status: "done",
+      transcript: outcome.text,
+      language: outcome.language ?? null,
+      processed: true,
+    });
+
+    // 5. Same pipeline as typed messages: tools, smart capture, clarifications,
+    //    and the prompt's voice rule (heard dates are confirmed, never trusted).
+    await handleMessage(env, chatId, userId, wrapTranscript(outcome.text, outcome.language));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await updateVoiceNote(env.DB, file.file_unique_id, {
+      status: "failed",
+      error: msg.slice(0, 300),
+      processed: true,
+    }).catch(() => undefined);
+    const reply = msg.startsWith("too_large")
+      ? "That voice note is over the 10 MB limit. Send a shorter one, or type your message."
+      : "Couldn't transcribe that voice note — the download or speech recognition failed. Please try again, or type your message.";
+    await sendText(env, chatId, reply);
+  }
+}
+
+// ---------- Device tasks (ORBIT 4.0 Phase 2) ----------
+
+async function audit(
+  env: Env,
+  actor: string,
+  event: string,
+  taskId?: string,
+  deviceId?: string,
+  detail?: string,
+): Promise<void> {
+  await env.DB
+    .prepare(
+      "INSERT INTO audit_log (ts, actor, event, task_id, device_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new Date().toISOString(), actor, event, taskId ?? null, deviceId ?? null, detail ?? null)
+    .run()
+    .catch((e) => console.error("audit", e));
+}
+
+async function getEstop(env: Env): Promise<EstopState> {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'estop'").first<{ value: string }>();
+  if (!row) return { active: false };
+  try {
+    const parsed = JSON.parse(row.value) as EstopState;
+    return { active: !!parsed.active, since: parsed.since, by: parsed.by };
+  } catch {
+    return { active: false };
+  }
+}
+
+async function setEstop(env: Env, state: EstopState): Promise<void> {
+  await env.DB
+    .prepare(
+      "INSERT INTO meta (key, value) VALUES ('estop', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+    )
+    .bind(JSON.stringify(state), JSON.stringify(state))
+    .run();
+}
+
+/**
+ * Create a task from a validated request. Category comes from the catalog —
+ * never from input. SENSITIVE tasks get an approval row bound to the exact
+ * action+params and start in WAITING_FOR_APPROVAL; everything else starts
+ * QUEUED (or WAITING_FOR_DEVICE when no device is paired).
+ */
+async function createTask(
+  env: Env,
+  req: { action: string; params: Record<string, unknown> },
+  requestedBy: string,
+  chatId: number,
+  reason?: string,
+): Promise<{ ok: true; task_id: string; status: TaskStatus; approval?: string } | { ok: false; error: string }> {
+  const v = validateTaskRequest(req);
+  if (!v.ok) return { ok: false, error: v.error };
+
+  const estop = await getEstop(env);
+  if (estop.active) {
+    return { ok: false, error: "emergency stop is active — /estop off before queueing new work" };
+  }
+
+  const device = await env.DB
+    .prepare("SELECT id FROM devices WHERE status = 'active' ORDER BY last_seen_at DESC LIMIT 1")
+    .first<{ id: string }>();
+  const category = v.action.category;
+  const sensitive = category === "SENSITIVE";
+  const now = Date.now();
+  const status: TaskStatus = sensitive
+    ? "WAITING_FOR_APPROVAL"
+    : device
+      ? "QUEUED"
+      : "WAITING_FOR_DEVICE";
+
+  const taskId = await nextId(env.DB, "task");
+  const paramsJson = canonicalJson(v.params);
+  // Sensitive tasks must be decided within 30 min (approval TTL); ordinary
+  // tasks get the standard 24 h window.
+  const finalExpires = sensitive
+    ? new Date(now + APPROVAL_TTL_MS).toISOString()
+    : taskExpiry(category, now);
+
+  await env.DB
+    .prepare(
+      `INSERT INTO tasks (id, device_id, action, params_json, category, status, reason, requested_by, chat_id, created_at, updated_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      taskId,
+      device?.id ?? null,
+      v.action.name,
+      paramsJson,
+      category,
+      status,
+      reason ?? null,
+      requestedBy,
+      chatId,
+      new Date(now).toISOString(),
+      new Date(now).toISOString(),
+      finalExpires,
+    )
+    .run();
+
+  let approvalPromptText: string | undefined;
+  if (sensitive) {
+    const aprId = await nextId(env.DB, "apr");
+    await env.DB
+      .prepare(
+        `INSERT INTO approvals (id, task_id, status, action, params_json, requested_at, expires_at)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
+      )
+      .bind(aprId, taskId, v.action.name, paramsJson, new Date(now).toISOString(), finalExpires)
+      .run();
+    approvalPromptText = approvalPrompt({
+      id: taskId,
+      action: v.action.name,
+      params_json: paramsJson,
+      reason: reason ?? null,
+      expires_at: finalExpires,
+    });
+  }
+
+  await audit(env, requestedBy, "task_created", taskId, device?.id, `${category}/${v.action.name} → ${status}`);
+  return { ok: true, task_id: taskId, status, ...(approvalPromptText ? { approval: approvalPromptText } : {}) };
+}
+
+/** Claim due tasks for a device: QUEUED/WAITING_FOR_DEVICE → RUNNING (atomic per task). */
+async function claimTasks(env: Env, deviceId: string, limit = 5): Promise<Array<{ id: string; action: string; params_json: string }>> {
+  const estop = await getEstop(env);
+  if (dispatchBlocked(estop, "RUNNING")) return [];
+  const now = Date.now();
+  const due = await env.DB
+    .prepare(
+      `SELECT id, action, params_json FROM tasks
+       WHERE status IN ('QUEUED', 'WAITING_FOR_DEVICE') AND (device_id IS NULL OR device_id = ?) AND expires_at > ?
+       ORDER BY created_at ASC LIMIT ?`,
+    )
+    .bind(deviceId, new Date(now).toISOString(), limit)
+    .all<{ id: string; action: string; params_json: string }>();
+  const claimed: Array<{ id: string; action: string; params_json: string }> = [];
+  for (const t of due.results ?? []) {
+    // Atomic claim: only one writer wins the transition edge.
+    const res = await env.DB
+      .prepare(
+        "UPDATE tasks SET status = 'RUNNING', claimed_at = ?, updated_at = ?, attempts = attempts + 1, device_id = ? WHERE id = ? AND status IN ('QUEUED', 'WAITING_FOR_DEVICE')",
+      )
+      .bind(new Date(now).toISOString(), new Date(now).toISOString(), deviceId, t.id)
+      .run();
+    if (res.meta.changes > 0) {
+      claimed.push(t);
+      await audit(env, `device:${deviceId}`, "task_claimed", t.id, deviceId);
+    }
+  }
+  return claimed;
+}
+
+/**
+ * Dead-daemon recovery: a RUNNING task whose claim is stale (no completion)
+ * goes back to QUEUED for retry, or FAILED after max attempts. Called on
+ * every poll so a crashed agent never wedges the ledger.
+ */
+async function recoverStaleClaims(env: Env): Promise<void> {
+  const cutoff = new Date(Date.now() - 2 * 60 * 1000).toISOString(); // 2 min stale window
+  const stale = await env.DB
+    .prepare("SELECT id, attempts FROM tasks WHERE status = 'RUNNING' AND claimed_at < ?")
+    .bind(cutoff)
+    .all<{ id: string; attempts: number }>();
+  for (const t of stale.results ?? []) {
+    if (t.attempts >= 3) {
+      await env.DB
+        .prepare("UPDATE tasks SET status = 'FAILED', error = 'agent stopped responding (3 attempts)', updated_at = ? WHERE id = ? AND status = 'RUNNING'")
+        .bind(new Date().toISOString(), t.id)
+        .run();
+      await audit(env, "system", "task_failed", t.id, undefined, "stale claim, attempts exhausted");
+    } else {
+      await env.DB
+        .prepare("UPDATE tasks SET status = 'QUEUED', claimed_at = NULL, updated_at = ? WHERE id = ? AND status = 'RUNNING'")
+        .bind(new Date().toISOString(), t.id)
+        .run();
+      await audit(env, "system", "task_requeued", t.id, undefined, "stale claim, retry");
+    }
+  }
+}
+
+/** RUNNING → VERIFYING → COMPLETED/FAILED. Never COMPLETED without verify. */
+async function completeTask(
+  env: Env,
+  taskId: string,
+  deviceId: string,
+  result: unknown,
+): Promise<{ ok: boolean; status: TaskStatus; detail: string }> {
+  const task = await env.DB
+    .prepare("SELECT id, action, params_json, category, status, device_id FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{ id: string; action: string; params_json: string; category: string; status: TaskStatus; device_id: string | null }>();
+  if (!task) return { ok: false, status: "FAILED", detail: "unknown task" };
+  if (task.device_id !== deviceId) return { ok: false, status: task.status, detail: "task not owned by this device" };
+  if (isTerminal(task.status)) {
+    // Idempotent replay: report current state, never re-transition.
+    return { ok: true, status: task.status, detail: `already ${task.status} (replay ignored)` };
+  }
+  if (task.status !== "RUNNING" && task.status !== "VERIFYING") {
+    return { ok: false, status: task.status, detail: `task is ${task.status}, not RUNNING` };
+  }
+
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("UPDATE tasks SET status = 'VERIFYING', result_json = ?, updated_at = ? WHERE id = ? AND status IN ('RUNNING','VERIFYING')")
+    .bind(JSON.stringify(result ?? null), now, taskId)
+    .run();
+
+  const action = ACTIONS[task.action];
+  let params: Record<string, unknown> = {};
+  try {
+    params = JSON.parse(task.params_json) as Record<string, unknown>;
+  } catch { /* validated at creation; fall back to {} */ }
+  const outcome = action ? verifyCompletion(action, params, result) : { verified: false, detail: "unknown action" };
+
+  const finalStatus: TaskStatus = outcome.verified ? "COMPLETED" : "FAILED";
+  if (!canTransition("VERIFYING", finalStatus)) return { ok: false, status: "FAILED", detail: "illegal transition" };
+  await env.DB
+    .prepare("UPDATE tasks SET status = ?, error = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'VERIFYING'")
+    .bind(finalStatus, outcome.verified ? null : outcome.detail, now, now, taskId)
+    .run();
+  await audit(env, `device:${deviceId}`, outcome.verified ? "task_completed" : "task_failed", taskId, deviceId, outcome.detail);
+  return { ok: outcome.verified, status: finalStatus, detail: outcome.detail };
+}
+
+/** Human-readable ledger line for /tasks and get_task. */
+async function taskLine(env: Env, taskId: string): Promise<string> {
+  const t = await env.DB
+    .prepare("SELECT id, action, category, status, reason, error, result_json, created_at, expires_at FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{
+      id: string; action: string; category: string; status: TaskStatus;
+      reason: string | null; error: string | null; result_json: string | null;
+      created_at: string; expires_at: string;
+    }>();
+  if (!t) return `No task ${taskId}.`;
+  const lines = [
+    `${t.id} · ${t.status} · ${t.category}/${t.action}`,
+    `created ${t.created_at} · expires ${t.expires_at}`,
+  ];
+  if (t.reason) lines.push(`reason: ${t.reason}`);
+  if (t.error) lines.push(`error: ${t.error}`);
+  if (t.status === "COMPLETED" && t.result_json) {
+    lines.push(`result: ${t.result_json.slice(0, 300)}`);
+  }
+  if (t.status === "WAITING_FOR_APPROVAL") lines.push(`decision: /approve ${t.id} or /deny ${t.id}`);
+  return lines.join("\n");
+}
+
+/** Approve/deny: single-use, bound to exact action+params, never expires silently. */
+async function decideApproval(
+  env: Env,
+  taskId: string,
+  decision: "approved" | "denied",
+  actor: string,
+): Promise<{ ok: boolean; message: string }> {
+  const task = await env.DB
+    .prepare("SELECT id, action, params_json, status, chat_id FROM tasks WHERE id = ?")
+    .bind(taskId)
+    .first<{ id: string; action: string; params_json: string; status: TaskStatus; chat_id: number | null }>();
+  if (!task) return { ok: false, message: `No task ${taskId}.` };
+  if (task.status !== "WAITING_FOR_APPROVAL") {
+    return { ok: false, message: `${taskId} is ${task.status} — nothing to decide.` };
+  }
+  const apr = await env.DB
+    .prepare("SELECT id, status, action, params_json, expires_at FROM approvals WHERE task_id = ?")
+    .bind(taskId)
+    .first<{ id: string; status: string; action: string; params_json: string; expires_at: string }>();
+  if (!apr) return { ok: false, message: `No approval on record for ${taskId}.` };
+  if (apr.status !== "pending") return { ok: false, message: `Approval already ${apr.status} (single-use).` };
+  if (isExpired(apr.expires_at, Date.now())) {
+    await env.DB.prepare("UPDATE approvals SET status = 'expired', decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'")
+      .bind(new Date().toISOString(), actor, apr.id).run();
+    await env.DB.prepare("UPDATE tasks SET status = 'EXPIRED', error = 'approval expired', updated_at = ? WHERE id = ? AND status = 'WAITING_FOR_APPROVAL'")
+      .bind(new Date().toISOString(), taskId).run();
+    await audit(env, actor, "approval_expired", taskId, undefined, apr.expires_at);
+    return { ok: false, message: `Approval for ${taskId} expired at ${apr.expires_at} — task marked EXPIRED.` };
+  }
+  // Binding: approval must match the task byte-for-byte on action+params.
+  if (!approvalMatchesTask(apr, task)) {
+    await audit(env, actor, "approval_binding_mismatch", taskId, undefined, "approval does not match task — refused");
+    return { ok: false, message: `Refused: approval binding mismatch on ${taskId}.` };
+  }
+
+  const now = new Date().toISOString();
+  // Single-use: flip pending → decided atomically.
+  const res = await env.DB
+    .prepare("UPDATE approvals SET status = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'")
+    .bind(decision, now, actor, apr.id)
+    .run();
+  if (res.meta.changes === 0) return { ok: false, message: "Approval already decided (race)." };
+
+  if (decision === "approved") {
+    const device = await env.DB
+      .prepare("SELECT id FROM devices WHERE status = 'active' ORDER BY last_seen_at DESC LIMIT 1")
+      .first<{ id: string }>();
+    await env.DB
+      .prepare("UPDATE tasks SET status = ?, device_id = ?, updated_at = ? WHERE id = ? AND status = 'WAITING_FOR_APPROVAL'")
+      .bind(device ? "QUEUED" : "WAITING_FOR_DEVICE", device?.id ?? null, now, taskId)
+      .run();
+    await audit(env, actor, "approved", taskId, device?.id, `${task.action} ${task.params_json.slice(0, 200)}`);
+    return { ok: true, message: `Approved ${taskId} (${task.action}) — it will run on the next device poll.` };
+  }
+  await env.DB
+    .prepare("UPDATE tasks SET status = 'CANCELLED', error = 'denied by user', updated_at = ? WHERE id = ? AND status = 'WAITING_FOR_APPROVAL'")
+    .bind(now, taskId)
+    .run();
+  await audit(env, actor, "denied", taskId, undefined, `${task.action} ${task.params_json.slice(0, 200)}`);
+  return { ok: true, message: `Denied ${taskId} (${task.action}) — task cancelled.` };
+}
+
+// ---------- Watchtower engine (ORBIT 4.0 Phase 4) ----------
+
+interface MonitorRow {
+  id: string;
+  chat_id: number;
+  type: MonitorType;
+  target: string;
+  config_json: string;
+  status: string;
+  interval_m: number;
+  last_hash: string | null;
+  last_state_json: string | null;
+  last_alert_at: string | null;
+  last_check_at: string | null;
+  fail_streak: number;
+}
+
+/** DNS-over-HTTPS (Cloudflare) — every A/AAAA answer must be public (T5). */
+async function dohResolve(host: string): Promise<string[]> {
+  const query = async (type: "A" | "AAAA"): Promise<string[]> => {
+    const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`, {
+      headers: { accept: "application/dns-json" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) throw new Error(`DoH HTTP ${res.status}`);
+    const body = (await res.json()) as { Answer?: Array<{ type: number; data: string }> };
+    return (body.Answer ?? [])
+      .filter((a) => (type === "A" ? a.type === 1 : a.type === 28))
+      .map((a) => a.data);
+  };
+  const [a, aaaa] = await Promise.all([query("A"), query("AAAA")]);
+  return [...a, ...aaaa];
+}
+
+// NOTE: must wrap fetch — passing the bare `fetch` reference breaks its
+// `this` binding in the Workers runtime ("Illegal invocation").
+const WATCH_DEPS: CheckDeps = {
+  fetchFn: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init),
+  dohResolve,
+};
+
+function buildWatchReport(outcome: CheckOutcome, announced: boolean, config: MonitorConfig): string {
+  switch (outcome.kind) {
+    case "baseline":
+      return `BASELINE recorded (${outcome.detail}) — silent; alerts start on the first real change.`;
+    case "unchanged":
+      return `OK — no change (${outcome.detail}).`;
+    case "changed":
+      return announced
+        ? `CHANGED — ${outcome.detail} · alert sent.`
+        : `CHANGED — ${outcome.detail} · alert suppressed by cooldown (${config.cooldown_m ?? DEFAULT_COOLDOWN_M}m).`;
+    case "error":
+      return announced
+        ? `ERROR — ${outcome.detail} · failure alert sent.`
+        : `ERROR — ${outcome.detail} · silent (failure alerts start at the 2nd consecutive one).`;
+  }
+}
+
+/**
+ * Run ONE monitor check end-to-end: decide (pure), persist state per the
+ * dedup/cooldown rules, record the run, send the alert if announced.
+ * Used by both the cron sweep and `/watch test`.
+ */
+async function runOneMonitorCheck(
+  env: Env,
+  m: MonitorRow,
+  now: number,
+  deps: CheckDeps,
+): Promise<{ outcome: CheckOutcome; announced: boolean; report: string }> {
+  let config: MonitorConfig = {};
+  try {
+    config = JSON.parse(m.config_json || "{}") as MonitorConfig;
+  } catch { /* treat as {} */ }
+  const outcome = await runMonitorCheck(
+    {
+      type: m.type,
+      target: m.target,
+      config,
+      last_hash: m.last_hash,
+      last_alert_at: m.last_alert_at,
+      now,
+      fail_streak: m.fail_streak,
+    },
+    deps,
+  );
+  const iso = new Date(now).toISOString();
+  let announced = false;
+
+  if (outcome.kind === "baseline") {
+    await env.DB
+      .prepare("UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
+      .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, m.id)
+      .run();
+  } else if (outcome.kind === "unchanged") {
+    await env.DB
+      .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
+      .bind(iso, iso, m.id)
+      .run();
+  } else if (outcome.kind === "changed") {
+    if (outcome.announce) {
+      await env.DB
+        .prepare(
+          "UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, last_alert_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, iso, m.id)
+        .run();
+      announced = true;
+      await sendText(env, m.chat_id, formatWatchAlert(m, "changed", outcome.detail));
+    } else {
+      // Keep the OLD hash: the change must still be detectable after the
+      // cooldown expires (otherwise a suppressed change is lost forever).
+      await env.DB
+        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
+        .bind(iso, iso, m.id)
+        .run();
+    }
+  } else {
+    const streak = m.fail_streak + 1;
+    if (outcome.announce) {
+      await env.DB
+        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = ?, last_alert_at = ?, updated_at = ? WHERE id = ?")
+        .bind(iso, streak, iso, iso, m.id)
+        .run();
+      announced = true;
+      await sendText(env, m.chat_id, formatWatchAlert(m, "error", outcome.detail, streak));
+    } else {
+      await env.DB
+        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = ?, updated_at = ? WHERE id = ?")
+        .bind(iso, streak, iso, m.id)
+        .run();
+    }
+  }
+
+  await env.DB
+    .prepare("INSERT INTO watch_runs (monitor_id, checked_at, outcome, announced, detail) VALUES (?, ?, ?, ?, ?)")
+    .bind(m.id, iso, outcome.kind, announced ? 1 : 0, outcome.detail)
+    .run();
+
+  return { outcome, announced, report: buildWatchReport(outcome, announced, config) };
+}
+
+/** Cron sweep: check every due active monitor (interval-aware, bounded). */
+async function handleWatchSweep(env: Env): Promise<string> {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  await env.DB
+    .prepare("INSERT INTO meta (key, value) VALUES ('watchtower_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .bind(nowIso)
+    .run();
+  const rows = await env.DB
+    .prepare(
+      "SELECT id, chat_id, type, target, config_json, status, interval_m, last_hash, last_state_json, last_alert_at, last_check_at, fail_streak FROM monitors WHERE status = 'active' ORDER BY COALESCE(last_check_at, '') ASC LIMIT 50",
+    )
+    .all<MonitorRow>();
+  const due = (rows.results ?? [])
+    .filter((m) => !m.last_check_at || now - Date.parse(m.last_check_at) >= m.interval_m * 60_000)
+    .slice(0, 10); // bounded per sweep — the next tick catches the rest
+  let checked = 0;
+  let alerted = 0;
+  let errors = 0;
+  for (const m of due) {
+    try {
+      const res = await runOneMonitorCheck(env, m, now, WATCH_DEPS);
+      checked++;
+      if (res.announced) alerted++;
+      if (res.outcome.kind === "error") errors++;
+    } catch (e) {
+      errors++;
+      console.log(`watch ${m.id} crashed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return `sweep: ${checked} checked, ${alerted} alerted, ${errors} error(s) of ${rows.results?.length ?? 0} active`;
+}
+
+// ---------- Automation engine (ORBIT 4.0 Phase 5) ----------
+
+const DEFAULT_GH_REPO = "Aarav-coder6943/Orbit";
+const GH_TIMEOUT_MS = 20_000;
+
+interface AutoRunRow {
+  id: string;
+  kind: AutoKind;
+  target: string;
+  external_id: string | null;
+  status: AutoStatus;
+  conclusion: string | null;
+  request_json: string;
+  detail: string | null;
+  chat_id: number;
+  requested_by: string;
+  dispatched_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+function ghRepo(env: Env): string {
+  return env.GH_REPO?.trim() || DEFAULT_GH_REPO;
+}
+
+/** GitHub API call with the Worker's token; throws on non-2xx with the reason.
+ * Default headers live HERE (not in the URL builders): GitHub rejects
+ * requests without a User-Agent with a plain-text 403 (verified live). */
+async function githubFetch(env: Env, url: string, init: RequestInit = {}): Promise<Response> {
+  if (!env.GITHUB_TOKEN) throw new Error("GitHub not configured (secret GITHUB_TOKEN missing)");
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "orbit-automation",
+    "x-github-api-version": "2022-11-28",
+    ...((init.headers as Record<string, string>) ?? {}),
+  };
+  const withAuth = withToken({ ...init, headers }, env.GITHUB_TOKEN);
+  const res = await fetch(url, { ...withAuth, signal: AbortSignal.timeout(GH_TIMEOUT_MS) });
+  if (!res.ok) {
+    let reason = `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { message?: string };
+      if (body.message) reason = `${res.status}: ${body.message.slice(0, 160)}`;
+    } catch { /* keep status */ }
+    throw new Error(reason);
+  }
+  return res;
+}
+
+async function insertAutoRun(
+  env: Env,
+  row: Omit<AutoRunRow, "external_id" | "conclusion" | "detail" | "finished_at" | "updated_at"> & { detail?: string },
+): Promise<AutoRunRow> {
+  const iso = new Date().toISOString();
+  await env.DB
+    .prepare(
+      "INSERT INTO automation_runs (id, kind, target, status, request_json, detail, chat_id, requested_by, dispatched_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(row.id, row.kind, row.target, row.status, row.request_json, row.detail ?? null, row.chat_id, row.requested_by, row.dispatched_at, iso)
+    .run();
+  return { ...row, external_id: null, conclusion: null, detail: row.detail ?? null, finished_at: null, updated_at: iso };
+}
+
+/**
+ * The ONLY transition into a terminal state: guarded UPDATE (idempotent —
+ * a race can't double-finish), then one Telegram notification + audit.
+ * Returns true when this call performed the transition.
+ */
+async function finishAutoRun(
+  env: Env,
+  run: { id: string; chat_id: number; kind: AutoKind; target: string },
+  status: AutoStatus,
+  conclusion: string | null,
+  detail: string,
+): Promise<boolean> {
+  const iso = new Date().toISOString();
+  const res = await env.DB
+    .prepare(
+      "UPDATE automation_runs SET status = ?, conclusion = ?, detail = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('DISPATCHED','RUNNING')",
+    )
+    .bind(status, conclusion, detail, iso, iso, run.id)
+    .run();
+  if (res.meta.changes === 0) return false; // already terminal — never notify twice
+
+  const icon = status === "COMPLETED" ? "✅" : "❌";
+  const label = run.kind === "n8n" ? `n8n /webhook/${run.target}` : run.kind === "github_event" ? `repository_dispatch ${run.target}` : `workflow ${run.target}`;
+  await sendText(env, run.chat_id, `${icon} ${run.id} — ${status}\n${label}\n${detail}\n\n/auto run ${run.id}`);
+  await audit(env, "system:automation", `auto_${status.toLowerCase()}`, undefined, run.id, detail.slice(0, 300));
+  return true;
+}
+
+/** Resolve the GitHub run id after a dispatch (best effort, newest match). */
+async function resolveGithubRunId(env: Env, run: AutoRunRow): Promise<string | null> {
+  const event = run.kind === "github" ? "workflow_dispatch" : "repository_dispatch";
+  const url = buildRunSearchUrl(ghRepo(env), event, run.dispatched_at);
+  const res = await githubFetch(env, url);
+  const body = (await res.json()) as { workflow_runs?: Array<{ id: number }> };
+  const id = body.workflow_runs?.[0]?.id;
+  console.log(`auto-resolve ${run.id}: url=${url} count=${body.workflow_runs?.length ?? -1} id=${id ?? "none"}`);
+  if (!id) return null;
+  await env.DB
+    .prepare("UPDATE automation_runs SET external_id = ?, updated_at = ? WHERE id = ? AND external_id IS NULL")
+    .bind(String(id), new Date().toISOString(), run.id)
+    .run();
+  return String(id);
+}
+
+/**
+ * Poll one open GitHub run: resolve external id if needed, fetch status,
+ * transition on terminal conclusions. Returns a human-readable line.
+ */
+async function refreshGithubRun(env: Env, run: AutoRunRow, now: number): Promise<{ line: string; finished: boolean }> {
+  if (runTimedOut(run.dispatched_at, now)) {
+    await finishAutoRun(env, run, "FAILED", "timeout", `no confirmation from GitHub within ${AUTO_TIMEOUT_MS / 3600_000}h`);
+    return { line: "timed out — no confirmation from GitHub", finished: true };
+  }
+  let externalId = run.external_id;
+  if (!externalId) {
+    externalId = await resolveGithubRunId(env, run);
+    if (!externalId) return { line: "dispatch accepted; GitHub has not created the run yet", finished: false };
+  }
+  const res = await githubFetch(env, buildRunStatusUrl(ghRepo(env), externalId));
+  const ghRun = (await res.json()) as Record<string, unknown>;
+  const mapped = mapGithubRun(ghRun);
+  if (mapped.status === "COMPLETED" || mapped.status === "FAILED") {
+    const finished = await finishAutoRun(env, run, mapped.status, mapped.conclusion, mapped.detail);
+    return { line: mapped.detail, finished };
+  }
+  const iso = new Date().toISOString();
+  await env.DB
+    .prepare("UPDATE automation_runs SET status = ?, detail = ?, updated_at = ? WHERE id = ? AND status IN ('DISPATCHED','RUNNING')")
+    .bind(mapped.status, mapped.detail, iso, run.id)
+    .run();
+  return { line: mapped.detail, finished: false };
+}
+
+/** Cron sweep: keep open runs moving; notify exactly once per terminal state. */
+async function handleAutoSweep(env: Env): Promise<string> {
+  const now = Date.now();
+  const rows = await env.DB
+    .prepare(
+      "SELECT id, kind, target, external_id, status, conclusion, request_json, detail, chat_id, requested_by, dispatched_at, finished_at, updated_at FROM automation_runs WHERE status IN ('DISPATCHED','RUNNING') ORDER BY dispatched_at ASC LIMIT 20",
+    )
+    .all<AutoRunRow>();
+  let finished = 0;
+  let errors = 0;
+  for (const run of rows.results ?? []) {
+    try {
+      if (run.kind === "n8n") {
+        // n8n completion arrives via callback; only the timeout applies here.
+        if (runTimedOut(run.dispatched_at, now)) {
+          if (await finishAutoRun(env, run, "FAILED", "timeout", `no n8n callback within ${AUTO_TIMEOUT_MS / 3600_000}h`)) finished++;
+        }
+        continue;
+      }
+      const res = await refreshGithubRun(env, run, now);
+      if (res.finished) finished++;
+    } catch (e) {
+      errors++;
+      console.log(`auto ${run.id} sweep error: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return `${rows.results?.length ?? 0} open, ${finished} finished, ${errors} error(s)`;
+}
+
+// ---------- Daily briefing (cron) ----------
+
+// Cron idempotency (P3): a job claims its IST day in cron_runs before doing
+// work; a duplicate fire (retry, manual double-click) sees the claim and
+// no-ops. Failures release the claim so the same day can retry. force=true
+// (manual test endpoint) takes over an existing claim instead.
+async function claimRun(db: D1Database, job: string, day: string, force = false): Promise<boolean> {
+  if (force) {
+    await db
+      .prepare("DELETE FROM cron_runs WHERE job = ? AND day = ?")
+      .bind(job, day)
+      .run();
+  }
+  const res = await db
+    .prepare("INSERT INTO cron_runs (job, day, ran_at, result) VALUES (?, ?, ?, 'running') ON CONFLICT (job, day) DO NOTHING")
+    .bind(job, day, new Date().toISOString())
+    .run();
+  return force || res.meta.changes > 0;
+}
+async function releaseRun(db: D1Database, job: string, day: string): Promise<void> {
+  await db.prepare("DELETE FROM cron_runs WHERE job = ? AND day = ? AND result = 'running'").bind(job, day).run();
+}
+async function finishRun(db: D1Database, job: string, day: string, result: string): Promise<void> {
+  await db.prepare("UPDATE cron_runs SET result = ? WHERE job = ? AND day = ?").bind(result, job, day).run();
+}
+
+/** /schedule — deterministic day view + routines + upcoming exceptions + mode. */
+async function scheduleOverview(env: Env): Promise<string> {
+  const day = todayIST();
+  const schedules = await loadSchedules(env.DB, "active");
+  const exceptions = await loadExceptions(env.DB, day, addDays(day, 14));
+  const modes = await loadModes(env.DB);
+
+  const lines: string[] = [];
+  lines.push(composeDay(schedules, exceptions, modes, day));
+
+  const routines = schedules.filter((s) => s.kind !== "event");
+  if (routines.length) {
+    lines.push("", "Recurring:");
+    for (const s of routines) lines.push(`- ${describeSchedule(s)}`);
+  }
+  const upcoming = exceptions.filter((e) => e.date > day);
+  if (upcoming.length) {
+    lines.push("", "Next 14 days:");
+    for (const e of upcoming) {
+      const who = e.schedule_id ? (routines.find((r) => r.id === e.schedule_id)?.title ?? e.schedule_id) : "all day";
+      lines.push(`- ${e.date}: ${who} ${e.kind}${e.note ? ` — ${e.note}` : ""}`);
+    }
+  }
+  if (!routines.length && !exceptions.length) {
+    lines.push("", "(nothing recurring yet — tell me e.g. \"school every weekday until 2:30\")");
+  }
+  return lines.join("\n");
+}
+
+// ---------- Mission Control data loaders (Phases 2-4) ----------
+
+interface FocusData {
+  focus: ReturnType<typeof rankFocus>;
+  overdue: { id: string; body: string; due_date: string }[];
+  dueToday: { id: string; body: string; due_date: string }[];
+  stalledProjects: { id: string; body: string; stalled_days: number }[];
+  projectViews: {
+    id: string;
+    body: string;
+    status: string;
+    stalled_days: number;
+    openCommitments: number;
+    dueSoon: string | null;
+  }[];
+  memoryCount: number;
+  decisionsDue: number;
+  records: RecordRow[];
+}
+
+async function loadFocusData(env: Env, day: string): Promise<FocusData> {
+  const rows = await env.DB
+    .prepare(
+      `SELECT id, kind, body, due_date, status, importance, effort_minutes, postpone_cost, depends_on,
+              priority_score, updated_at
+       FROM records WHERE status = 'active' AND kind IN ('commitment', 'project')
+       ORDER BY created_at DESC LIMIT 40`,
+    )
+    .all<RecordRow>();
+  const records = rows.results ?? [];
+
+  const projects: ProjectInfo[] = records
+    .filter((r) => r.kind === "project")
+    .map((r) => ({
+      id: r.id,
+      body: r.body,
+      active: r.status === "active",
+      stalled_days: Math.max(0, Math.floor((Date.now() - Date.parse(r.updated_at)) / 86_400_000)),
+    }));
+  const commitments = records.filter((r) => r.kind === "commitment");
+  const focus = rankFocus(commitments, projects, day);
+
+  const overdue = commitments
+    .filter((r) => r.due_date && r.due_date < day)
+    .sort((a, b) => (a.due_date! < b.due_date! ? -1 : 1))
+    .map((r) => ({ id: r.id, body: r.body, due_date: r.due_date! }));
+  const dueToday = commitments
+    .filter((r) => r.due_date === day)
+    .map((r) => ({ id: r.id, body: r.body, due_date: r.due_date! }));
+
+  const projectViews = projects.map((p) => {
+    const linked = commitments.filter((c) => c.depends_on === p.id);
+    const dues = linked.map((c) => c.due_date).filter((d): d is string => !!d).sort();
+    return {
+      id: p.id,
+      body: p.body,
+      status: p.active ? "active" : "inactive",
+      stalled_days: p.stalled_days,
+      openCommitments: linked.length,
+      dueSoon: dues[0] ?? null,
+    };
+  });
+  const stalledProjects = projectViews
+    .filter((p) => p.status === "active" && p.stalled_days > 7)
+    .map((p) => ({ id: p.id, body: p.body, stalled_days: p.stalled_days }));
+
+  const memCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM memory WHERE status = 'active'").first<{ n: number }>();
+  const decCount = await env.DB
+    .prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL AND review_on IS NOT NULL AND review_on <= ?")
+    .bind(day)
+    .first<{ n: number }>();
+
+  return {
+    focus,
+    overdue,
+    dueToday,
+    stalledProjects,
+    projectViews,
+    memoryCount: memCount?.n ?? 0,
+    decisionsDue: decCount?.n ?? 0,
+    records,
+  };
+}
+
+/** Shared day context for views: schedules + exceptions + modes. */
+async function dayContext(env: Env, day: string) {
+  const [schedules, exceptions, modes] = await Promise.all([
+    loadSchedules(env.DB, "active"),
+    loadExceptions(env.DB, day, addDays(day, 14)),
+    loadModes(env.DB),
+  ]);
+  return { schedules, exceptions, modes, dayBlock: composeDay(schedules, exceptions, modes, day) };
+}
+
+async function missionControlView(env: Env, command: string): Promise<string> {
+  const day = todayIST();
+  const data = await loadFocusData(env, day);
+  const ctx = await dayContext(env, day);
+
+  if (command === "focus") {
+    return `Focus — ${day}\n\n${focusLines(data.focus, 5, 3)}`;
+  }
+  if (command === "status") {
+    return composeStatus({
+      day,
+      dayBlock: ctx.dayBlock,
+      focus: data.focus,
+      overdue: data.overdue,
+      decisionsDue: data.decisionsDue,
+      stalledProjects: data.stalledProjects,
+      memoryCount: data.memoryCount,
+    });
+  }
+  if (command === "today") {
+    return composeToday({ day, dayBlock: ctx.dayBlock, dueToday: data.dueToday, focus: data.focus });
+  }
+  if (command === "week") {
+    const due = await env.DB
+      .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND due_date IS NOT NULL AND status = 'active' AND due_date >= ? AND due_date <= ? ORDER BY due_date")
+      .bind(day, addDays(day, 7))
+      .all<{ id: string; body: string; due_date: string }>();
+    return composeWeek(ctx.schedules, ctx.exceptions, ctx.modes, due.results ?? [], day);
+  }
+  // projects — upgraded view: health, honest progress, next action
+  return projectSummaries(env, day);
+}
+
+async function memoryOverview(env: Env): Promise<string> {
+  const rows = await env.DB
+    .prepare("SELECT id, kind, content, corrected_from, updated_at FROM memory WHERE status = 'active' ORDER BY kind, updated_at DESC LIMIT 50")
+    .all<{ id: string; kind: string; content: string; corrected_from: string | null; updated_at: string }>();
+  const list = rows.results ?? [];
+  if (!list.length) return "Memory is empty — tell me a preference or fact and I'll remember it.";
+  const byKind = { fact: [], assumption: [], suggestion: [] } as Record<string, typeof list>;
+  for (const r of list) (byKind[r.kind] ??= []).push(r);
+  const lines: string[] = ["Memory (say 'correct <id> ...' or 'forget <id>' to change):"];
+  for (const kind of ["fact", "assumption", "suggestion"] as const) {
+    if (!byKind[kind]?.length) continue;
+    lines.push("", `${kind.toUpperCase()}S:`);
+    for (const r of byKind[kind]) {
+      lines.push(`- ${r.id}: ${r.content}${r.corrected_from ? ` (corrected ${r.updated_at.slice(0, 10)})` : ""}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+async function reviewOverview(env: Env): Promise<string> {
+  const day = todayIST();
+  const due = await env.DB
+    .prepare(
+      "SELECT id, decided_on, decision, rationale, expected, review_on FROM decisions WHERE outcome IS NULL AND review_on <= ? ORDER BY review_on ASC LIMIT 10",
+    )
+    .bind(day)
+    .all<{ id: string; decided_on: string; decision: string; rationale: string | null; expected: string | null; review_on: string }>();
+  const recent = await env.DB
+    .prepare(
+      "SELECT id, decided_on, decision, outcome, reviewed_at FROM decisions WHERE reviewed_at IS NOT NULL ORDER BY reviewed_at DESC LIMIT 5",
+    )
+    .all<{ id: string; decided_on: string; decision: string; outcome: string; reviewed_at: string }>();
+
+  const lines: string[] = [`Decision review — ${day}`];
+  const dueList = due.results ?? [];
+  if (dueList.length) {
+    lines.push("", "Due for review:");
+    for (const d of dueList) {
+      lines.push(`- ${d.id} (${d.decided_on}): ${d.decision}`);
+      if (d.rationale) lines.push(`  why: ${d.rationale}`);
+      if (d.expected) lines.push(`  expected: ${d.expected}`);
+      lines.push(`  → tell me the outcome and I'll record it`);
+    }
+  } else {
+    lines.push("", "No decisions due for review.");
+  }
+  const recentList = recent.results ?? [];
+  if (recentList.length) {
+    lines.push("", "Recently reviewed:");
+    for (const d of recentList) lines.push(`- ${d.id}: ${d.decision} → ${d.outcome}`);
+  }
+  const openCount = await env.DB
+    .prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL")
+    .first<{ n: number }>();
+  lines.push("", `Open decisions: ${openCount?.n ?? 0} (log new ones by telling me a decision)`);
+  return lines.join("\n");
+}
+
+// ---------- Day planner store (v3 Phase 1; pure logic in planner.ts) ----------
+
+interface PlanRow {
+  id: string;
+  date: string;
+  version: number;
+  status: string;
+  reason: string | null;
+  window_start: string | null;
+  window_end: string | null;
+  notes: string | null;
+  source: string;
+  created_at: string;
+}
+
+interface PlanItemRow {
+  id: number;
+  plan_id: string;
+  seq: number;
+  kind: "task" | "fixed";
+  record_id: string | null;
+  title: string;
+  start_time: string | null;
+  end_time: string | null;
+  effort_minutes: number | null;
+  priority: number | null;
+  band: string | null;
+  status: string;
+  note: string | null;
+}
+
+async function loadActivePlan(db: D1Database, date: string): Promise<PlanRow | null> {
+  return db
+    .prepare("SELECT * FROM plans WHERE date = ? AND status = 'active'")
+    .bind(date)
+    .first<PlanRow>();
+}
+
+async function loadPlanItems(db: D1Database, planId: string): Promise<PlanItemRow[]> {
+  const rows = await db
+    .prepare("SELECT * FROM plan_items WHERE plan_id = ? ORDER BY seq ASC")
+    .bind(planId)
+    .all<PlanItemRow>();
+  return rows.results ?? [];
+}
+
+/** Compose any date's active plan from the DB (used by /plan, get_plan, plan_day). */
+async function planViewFor(env: Env, date: string): Promise<string> {
+  const plan = await loadActivePlan(env.DB, date);
+  if (!plan) return `No plan for ${date} yet — say "Plan my day" (or use /plan).`;
+  const [items, modes] = await Promise.all([loadPlanItems(env.DB, plan.id), loadModes(env.DB)]);
+  const mode = activeMode(modes, date);
+  return composePlanView({
+    date: plan.date,
+    version: plan.version,
+    reason: plan.reason,
+    mode: mode ? `${mode.name}${mode.ends_on ? ` (until ${mode.ends_on})` : ""}` : null,
+    window: {
+      start: plan.window_start ?? DEFAULT_WINDOW.start,
+      end: plan.window_end ?? DEFAULT_WINDOW.end,
+    },
+    windowNote: "recorded at plan time",
+    items: items.map((x) => ({
+      kind: x.kind,
+      title: x.title,
+      start: x.start_time,
+      end: x.end_time,
+      status: x.status,
+      record_id: x.record_id,
+      score: x.priority,
+      band: x.band,
+      note: x.note,
+    })),
+    notes: plan.notes ? plan.notes.split("\n").filter(Boolean) : [],
+  });
+}
+
+/**
+ * plan_day — build or revise a day plan. Read-only over schedules/records;
+ * writes only plans/plan_items. Idempotent when a plan already exists unless
+ * revise=true (which supersedes the old version, never overwrites it).
+ */
+async function planDay(env: Env, a: Record<string, unknown>, source: string): Promise<string> {
+  const date = a.date == null ? todayIST() : String(a.date);
+  if (!isValidDate(date)) return "error: date must be YYYY-MM-DD";
+  const revise = a.revise === true;
+  const reason = a.reason != null ? String(a.reason).trim().slice(0, 200) : null;
+  if (revise && !reason) return "error: revise requires a reason (what changed)";
+
+  const fromTime = a.from_time == null ? null : isValidTime(a.from_time) ? String(a.from_time) : null;
+  if (a.from_time != null && !fromTime) return "error: from_time must be HH:MM";
+  const userWindow = a.window_start != null || a.window_end != null;
+  if (userWindow && !isValidWindow(a.window_start, a.window_end)) {
+    return "error: window_start/window_end must be HH:MM with end after start";
+  }
+
+  const prev = await loadActivePlan(env.DB, date);
+  if (prev && !revise) return planViewFor(env, date); // idempotent — no duplicate versions
+
+  // --- Read day context (read-only) ---
+  const schedules = await loadSchedules(env.DB, "active");
+  const exceptions = await loadExceptions(env.DB, date, date);
+  const { active: activeItems } = occurrencesFor(schedules, { date, exceptions });
+  const active = activeItems.map((i) => i.schedule);
+
+  // Window precedence: user-stated > availability schedule > disclosed default.
+  let window: TimeRange = DEFAULT_WINDOW;
+  let windowNote = "default, no availability schedule set";
+  const avail = active.find((s) => s.kind === "availability" && s.start_time && s.end_time);
+  if (avail) {
+    window = { start: avail.start_time!, end: avail.end_time! };
+    windowNote = "from your availability schedule";
+  }
+  if (userWindow) {
+    window = { start: String(a.window_start), end: String(a.window_end) };
+    windowNote = "user-stated";
+  }
+
+  const wholeDayExc = exceptions.find((e) => e.schedule_id === null);
+  const allDayFixed = active.find((s) => s.kind !== "availability" && (!s.start_time || !s.end_time));
+  const allDayBlocked = !!wholeDayExc || !!allDayFixed;
+  const allDayReason = wholeDayExc
+    ? `day blocked: ${wholeDayExc.kind}${wholeDayExc.note ? ` — ${wholeDayExc.note}` : ""}`
+    : allDayFixed
+      ? `all day: ${allDayFixed.title}`
+      : null;
+
+  const fixed: TimeRange[] = active
+    .filter((s) => s.kind !== "availability" && s.start_time && s.end_time)
+    .map((s) => ({ start: s.start_time!, end: s.end_time! }));
+
+  // --- Task candidates: ranked commitments; done/skipped never re-planned ---
+  const fd = await loadFocusData(env, date);
+  const prevItems = prev ? await loadPlanItems(env.DB, prev.id) : [];
+  const closedIds = new Set(
+    prevItems.filter((x) => x.kind === "task" && (x.status === "done" || x.status === "skipped") && x.record_id).map((x) => x.record_id!),
+  );
+  const tasks: TaskCandidate[] = fd.focus
+    .filter((f) => f.record.kind === "commitment" && !closedIds.has(f.record.id))
+    .map((f) => ({
+      record_id: f.record.id,
+      title: f.record.body,
+      effort_minutes: f.record.effort_minutes,
+      score: f.result.score,
+      band: f.result.band,
+    }));
+
+  const plan = buildPlan({ window, fixed, allDayBlocked, allDayReason, tasks, fromTime });
+
+  // --- Persist (append-only versioning) ---
+  const maxRow = await env.DB.prepare("SELECT MAX(version) AS v FROM plans WHERE date = ?").bind(date).first<{ v: number | null }>();
+  const version = (maxRow?.v ?? 0) + 1;
+  const planId = await nextId(env.DB, "plan");
+  const now = new Date().toISOString();
+  if (prev) await env.DB.prepare("UPDATE plans SET status = 'superseded' WHERE id = ?").bind(prev.id).run();
+  await env.DB
+    .prepare(
+      `INSERT INTO plans (id, date, version, status, reason, window_start, window_end, notes, source, created_at)
+       VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(planId, date, version, revise ? reason : null, window.start, window.end, plan.assumptions.map((x) => x.note).join("\n") || null, source, now)
+    .run();
+
+  let seq = 0;
+  const insertItem = async (v: {
+    kind: "task" | "fixed";
+    record_id: string | null;
+    title: string;
+    start: string | null;
+    end: string | null;
+    effort?: number | null;
+    score?: number | null;
+    band?: string | null;
+    status?: string;
+    note?: string | null;
+  }) => {
+    seq += 1;
+    await env.DB
+      .prepare(
+        `INSERT INTO plan_items (plan_id, seq, kind, record_id, title, start_time, end_time, effort_minutes, priority, band, status, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(planId, seq, v.kind, v.record_id, v.title, v.start, v.end, v.effort ?? null, v.score ?? null, v.band ?? null, v.status ?? "pending", v.note ?? null, now, now)
+      .run();
+  };
+
+  // 1) fixed schedule snapshot (chronological, all-day included)
+  const fixedSorted = active
+    .filter((s) => s.kind !== "availability")
+    .sort((a2, b2) => (a2.start_time ?? "99:99").localeCompare(b2.start_time ?? "99:99"));
+  for (const s of fixedSorted) {
+    await insertItem({ kind: "fixed", record_id: s.id, title: s.title, start: s.start_time, end: s.end_time });
+  }
+  // 2) new placements (chronological) with their assumption notes
+  const byStart = [...plan.slots].sort((x, y) => x.start.localeCompare(y.start));
+  for (const slot of byStart) {
+    const assumption = plan.assumptions.find((x) => x.record_id === slot.record_id)?.note ?? null;
+    await insertItem({
+      kind: "task",
+      record_id: slot.record_id,
+      title: slot.title,
+      start: slot.start,
+      end: slot.end,
+      effort: slot.effort_minutes,
+      score: slot.score,
+      band: slot.band,
+      note: assumption,
+    });
+  }
+  // 3) carried done/skipped items keep their original times (history intact)
+  for (const item of prevItems.filter((x) => x.kind === "task" && (x.status === "done" || x.status === "skipped"))) {
+    await insertItem({
+      kind: "task",
+      record_id: item.record_id,
+      title: item.title,
+      start: item.start_time,
+      end: item.end_time,
+      effort: item.effort_minutes,
+      score: item.priority,
+      band: item.band,
+      status: item.status,
+      note: item.note,
+    });
+  }
+  // 4) honest gaps: tasks that didn't fit, with the real reason
+  for (const u of plan.unscheduled) {
+    await insertItem({
+      kind: "task",
+      record_id: u.record_id,
+      title: u.title,
+      start: null,
+      end: null,
+      score: u.score,
+      note: u.reason,
+    });
+  }
+
+  return planViewFor(env, date);
+}
+
+/** update_plan_item — status transitions only; never rewrites times. */
+async function updatePlanItem(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = Number(a.item_id);
+  if (!Number.isInteger(id) || id < 1) return "error: item_id must be the numeric id shown in the plan";
+  const status = a.status;
+  if (status !== "done" && status !== "postponed" && status !== "skipped") {
+    return "error: status must be done, postponed or skipped";
+  }
+  const row = await env.DB
+    .prepare(
+      "SELECT pi.*, p.date FROM plan_items pi JOIN plans p ON p.id = pi.plan_id WHERE pi.id = ? AND p.status = 'active'",
+    )
+    .bind(id)
+    .first<PlanItemRow & { date: string }>();
+  if (!row) return `error: no active plan item ${id}`;
+  if (row.kind === "fixed") return "error: fixed schedule items are not plan tasks (use schedule tools to change those)";
+  const note = a.note != null ? String(a.note).slice(0, 200) : row.note;
+  let actual: number | null = null;
+  if (a.actual_minutes != null && a.actual_minutes !== "") {
+    const n = Number(a.actual_minutes);
+    if (!Number.isInteger(n) || n < 1 || n > 60 * 24 * 30) return "error: actual_minutes must be 1-43200";
+    actual = n;
+  }
+  await env.DB
+    .prepare("UPDATE plan_items SET status = ?, note = ?, actual_minutes = COALESCE(?, actual_minutes), updated_at = ? WHERE id = ?")
+    .bind(status, note, actual, new Date().toISOString(), id)
+    .run();
+  const effortNote = actual != null ? ` (actual ${actual}m recorded)` : "";
+  const hint =
+    status === "done"
+      ? " — /plan to see progress"
+      : status === "postponed"
+        ? " — say \"reorganise my remaining day\" to fit it back in"
+        : "";
+  return `plan item ${id} (${row.title}) → ${status}${effortNote}${hint}`;
+}
+
+// ---------- Project intelligence store (v3 Phase 2) ----------
+
+async function addMilestone(env: Env, a: Record<string, unknown>): Promise<string> {
+  const projectId = String(a.project_id ?? "");
+  if (!/^orbit-project-\d{4,}$/.test(projectId)) return "error: project_id must be an orbit-project-… id (use search_records)";
+  const title = String(a.title ?? "").trim().slice(0, 200);
+  if (!title) return "error: title is required";
+  const project = await env.DB.prepare("SELECT id FROM records WHERE id = ? AND kind = 'project'").bind(projectId).first<{ id: string }>();
+  if (!project) return `error: no project ${projectId}`;
+  let due: string | null = null;
+  if (a.due_date != null && a.due_date !== "") {
+    const d = String(a.due_date);
+    if (!isValidDate(d)) return "error: due_date must be YYYY-MM-DD";
+    due = d;
+  }
+  const id = await nextId(env.DB, "ms");
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("INSERT INTO milestones (id, project_id, title, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?)")
+    .bind(id, projectId, title, due, now, now)
+    .run();
+  return `milestone ${id} added to ${projectId}: ${title}${due ? ` (due ${due})` : ""}`;
+}
+
+async function updateMilestone(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.milestone_id ?? "");
+  if (!/^orbit-ms-\d{4,}$/.test(id)) return "error: milestone_id must be an orbit-ms-… id (use project_detail)";
+  const status = a.status;
+  if (status !== "active" && status !== "done") return "error: status must be active or done";
+  const row = await env.DB.prepare("SELECT id, title, status FROM milestones WHERE id = ?").bind(id).first<{ id: string; title: string; status: string }>();
+  if (!row) return `error: no milestone ${id}`;
+  await env.DB.prepare("UPDATE milestones SET status = ?, updated_at = ? WHERE id = ?").bind(status, new Date().toISOString(), id).run();
+  return `milestone ${id} (${row.title}): ${row.status} → ${status}`;
+}
+
+/** Membership: commitments linked by records.project OR records.depends_on. */
+async function projectMembership(env: Env, projectId: string): Promise<RecordRow[]> {
+  const rows = await env.DB
+    .prepare(
+      `SELECT id, kind, body, due_date, status, importance, effort_minutes, postpone_cost, depends_on,
+              priority_score, updated_at, project, blocker
+       FROM records WHERE kind = 'commitment' AND status IN ('active','done')
+         AND (project = ? OR depends_on = ?)`,
+    )
+    .bind(projectId, projectId)
+    .all<RecordRow>();
+  return rows.results ?? [];
+}
+
+async function projectDetail(env: Env, projectId: string): Promise<string> {
+  if (!projectId) return "error: project_id is required";
+  const project = await env.DB.prepare("SELECT * FROM records WHERE id = ? AND kind = 'project'").bind(projectId).first<RecordRow>();
+  if (!project) return `error: no project ${projectId} (use search_records)`;
+
+  const [msRows, tasks] = await Promise.all([
+    env.DB.prepare("SELECT id, title, due_date, status FROM milestones WHERE project_id = ? ORDER BY status ASC, created_at ASC").bind(projectId).all<Milestone>(),
+    projectMembership(env, projectId),
+  ]);
+  const milestones = msRows.results ?? [];
+  const day = todayIST();
+  const stalledDays = Math.max(0, Math.floor((Date.now() - Date.parse(project.updated_at)) / 86_400_000));
+  const open = tasks.filter((t) => t.status === "active");
+  const overdue = open.filter((t) => t.due_date && t.due_date < day);
+
+  const pTasks: ProjectTask[] = tasks.map((t) => ({ id: t.id, title: t.body, status: t.status, due_date: t.due_date, score: t.priority_score }));
+  const progress = projectProgress(milestones, pTasks);
+  const health = projectHealth({
+    blocker: project.blocker ?? null,
+    taskBlockers: open.filter((t) => t.blocker).length,
+    overdueCount: overdue.length,
+    openTasks: open.length,
+    activeMilestones: milestones.filter((m) => m.status === "active").length,
+    trackedItems: progress.itemsTotal,
+    stalledDays,
+  });
+  const action = nextAction(pTasks);
+
+  return composeProjectDetail({
+    id: project.id,
+    title: project.body,
+    health,
+    progress,
+    milestones,
+    next: action,
+    openTasks: pTasks.filter((t) => t.status === "active"),
+  });
+}
+
+async function setRecordStatus(env: Env, a: Record<string, unknown>): Promise<string> {
+  const id = String(a.record_id ?? "");
+  if (!/^orbit-\w+-\d{4,}$/.test(id)) return "error: record_id must be an orbit-… id (use search_records)";
+  const status = a.status;
+  if (status !== "active" && status !== "done" && status !== "archived") return "error: status must be active, done or archived";
+  const row = await env.DB.prepare("SELECT id, body, status FROM records WHERE id = ?").bind(id).first<{ id: string; body: string; status: string }>();
+  if (!row) return `error: no record ${id}`;
+  await env.DB.prepare("UPDATE records SET status = ?, updated_at = ? WHERE id = ?").bind(status, new Date().toISOString(), id).run();
+  return `${id}: ${row.status} → ${status}`;
+}
+
+// ---------- Mission mode (v3 Phase 3) ----------
+
+/** Build (if needed) and compose today's mission view + inline markup. */
+async function missionViewFor(env: Env): Promise<{ text: string; markup: unknown }> {
+  const day = todayIST();
+  let plan = await loadActivePlan(env.DB, day);
+  if (!plan) {
+    // Deterministic auto-build: the mission is the execution view of a plan.
+    await planDay(env, { date: day }, "mission");
+    plan = await loadActivePlan(env.DB, day);
+  }
+  const items = plan ? await loadPlanItems(env.DB, plan.id) : [];
+  const modes = await loadModes(env.DB);
+  const mode = activeMode(modes, day);
+
+  const tasks: MissionTask[] = items
+    .filter((x) => x.kind === "task")
+    .map((x) => ({
+      item_id: x.id,
+      record_id: x.record_id,
+      title: x.title,
+      start: x.start_time,
+      end: x.end_time,
+      effort_minutes: x.effort_minutes,
+      score: x.priority,
+      band: x.band,
+      status: x.status,
+    }));
+
+  // Whole-day block: every pending task unscheduled, all carrying the
+  // planner's "day blocked: …" note (set by planDay on exceptions).
+  const pendingItems = items.filter((x) => x.kind === "task" && x.status === "pending");
+  const blockedPrefix = "day blocked: ";
+  const blockedReason =
+    pendingItems.length > 0 && pendingItems.every((x) => !x.start_time && x.note?.startsWith(blockedPrefix))
+      ? (pendingItems[0].note ?? "").slice(blockedPrefix.length)
+      : null;
+
+  let fallbackFocus: { record_id: string; title: string; score: number; band: string }[] = [];
+  if (!plan) {
+    const fd = await loadFocusData(env, day);
+    fallbackFocus = fd.focus.slice(0, 5).map((f) => ({ record_id: f.record.id, title: f.record.body, score: f.result.score, band: f.result.band }));
+  }
+
+  const mission = buildMission({
+    date: day,
+    mode: mode ? `${mode.name}${mode.ends_on ? ` (until ${mode.ends_on})` : ""}` : null,
+    hasPlan: !!plan,
+    planReason: plan?.reason ?? null,
+    blockedReason,
+    tasks,
+    fallbackFocus,
+  });
+  return { text: composeMission(mission), markup: missionMarkup(mission) };
+}
+
+// ---------- Project summaries for /projects (v3 Phase 2) ----------
+
+async function projectSummaries(env: Env, day: string): Promise<string> {
+  const rows = await env.DB
+    .prepare("SELECT id, body, updated_at, blocker FROM records WHERE kind = 'project' AND status = 'active' ORDER BY updated_at DESC LIMIT 20")
+    .all<{ id: string; body: string; updated_at: string; blocker: string | null }>();
+  const projects = rows.results ?? [];
+  if (!projects.length) return composeProjectSummaries(day, []);
+
+  const summaries: ProjectSummary[] = [];
+  for (const p of projects) {
+    const [msRows, tasks] = await Promise.all([
+      env.DB.prepare("SELECT id, title, due_date, status FROM milestones WHERE project_id = ?").bind(p.id).all<Milestone>(),
+      projectMembership(env, p.id),
+    ]);
+    const milestones = msRows.results ?? [];
+    const open = tasks.filter((t) => t.status === "active");
+    const stalledDays = Math.max(0, Math.floor((Date.now() - Date.parse(p.updated_at)) / 86_400_000));
+    const pTasks: ProjectTask[] = tasks.map((t) => ({ id: t.id, title: t.body, status: t.status, due_date: t.due_date, score: t.priority_score }));
+    const progress = projectProgress(milestones, pTasks);
+    const health = projectHealth({
+      blocker: p.blocker,
+      taskBlockers: open.filter((t) => t.blocker).length,
+      overdueCount: open.filter((t) => t.due_date && t.due_date < day).length,
+      openTasks: open.length,
+      activeMilestones: milestones.filter((m) => m.status === "active").length,
+      trackedItems: progress.itemsTotal,
+      stalledDays,
+    });
+    const action = nextAction(pTasks);
+    summaries.push({ id: p.id, body: p.body, health, progress, nextAction: action?.title ?? null, stalledDays });
+  }
+  return composeProjectSummaries(day, summaries);
+}
+
+// ---------- Personal analytics (v3 Phase 5, /stats — all measured) ----------
+
+async function statsView(env: Env): Promise<string> {
+  const day = todayIST();
+  const weekAgo = addDays(day, -7);
+
+  const [planRows, bandRows, doneRows, post7, cap7, close7] = await Promise.all([
+    env.DB.prepare(
+      `SELECT pi.status, pi.effort_minutes, pi.actual_minutes FROM plan_items pi
+       JOIN plans p ON p.id = pi.plan_id WHERE p.status = 'active' AND p.date >= ?`,
+    )
+      .bind(weekAgo)
+      .all<PlanItemStat>(),
+    env.DB.prepare("SELECT priority_score FROM records WHERE status = 'active' AND kind IN ('commitment','project')").all<{ priority_score: number | null }>(),
+    env.DB.prepare("SELECT substr(updated_at, 1, 10) AS d FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?")
+      .bind(`${weekAgo}T00:00:00`)
+      .all<{ d: string }>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM plan_items pi JOIN plans p ON p.id = pi.plan_id WHERE pi.status = 'postponed' AND p.date >= ?")
+      .bind(weekAgo)
+      .first<{ n: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE created_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+  ]);
+
+  // Bands derived via the shared bandOfScore (same cutoffs as the engine).
+  return composeStats({
+    day,
+    plannedVsCompleted: plannedVsCompleted(planRows.results ?? []),
+    distribution: priorityDistribution((bandRows.results ?? []).map((r) => (r.priority_score == null ? null : bandOfScore(r.priority_score)))),
+    effort: effortAccuracy(planRows.results ?? []),
+    completionPattern: completionByWeekday((doneRows.results ?? []).map((r) => r.d)),
+    postponements7d: post7?.n ?? 0,
+    captures7d: cap7?.n ?? 0,
+    closed7d: close7?.n ?? 0,
+  });
+}
+
+// ---------- Intelligent follow-ups (v3 Phase 4 — deterministic, free) ----------
+
+async function runFollowups(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const day = todayIST();
+  if (!(await claimRun(env.DB, "followups", day, force))) return `skipped: followups already ran on ${day}`;
+
+  try {
+    const weekAgo = addDays(day, -7);
+    const now = new Date();
+    const nowMinutes = now.getUTCHours() * 60 + now.getUTCMinutes() + 330; // IST = UTC+330
+    const norm = nowMinutes % 1440;
+
+    const [overdueRows, dueRows, staleRows, postponedRows, sentRows, doneRows] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active'
+         AND due_date IS NOT NULL AND due_date < ? ORDER BY due_date LIMIT 20`,
+      )
+        .bind(day)
+        .all<{ id: string; body: string; due_date: string }>(),
+      env.DB.prepare(
+        `SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active'
+         AND due_date = ? ORDER BY priority_score DESC LIMIT 20`,
+      )
+        .bind(day)
+        .all<{ id: string; body: string; due_date: string }>(),
+      env.DB.prepare(
+        `SELECT id, body, CAST(julianday(?) - julianday(created_at) AS INTEGER) AS age
+         FROM records WHERE kind = 'commitment' AND status = 'active'
+         AND due_date IS NULL AND created_at < ? ORDER BY created_at LIMIT 20`,
+      )
+        .bind(day, `${addDays(day, -30)}T00:00:00`)
+        .all<{ id: string; body: string; age: number }>(),
+      env.DB.prepare(
+        `SELECT record_id, COUNT(*) AS n FROM plan_items
+         WHERE status = 'postponed' AND record_id IS NOT NULL GROUP BY record_id HAVING n >= 3`,
+      )
+        .all<{ record_id: string; n: number }>(),
+      env.DB.prepare("SELECT target_id, kind FROM followups WHERE day = ?").bind(day).all<{ target_id: string; kind: string }>(),
+      env.DB.prepare(
+        `SELECT DISTINCT record_id FROM plan_items pi JOIN plans p ON p.id = pi.plan_id
+         WHERE p.date = ? AND p.status = 'active' AND pi.status = 'done' AND record_id IS NOT NULL`,
+      )
+        .bind(day)
+        .all<{ record_id: string }>(),
+    ]);
+
+    const asTarget = (r: { id: string; body: string; due_date?: string | null; age?: number }): FollowupTarget => ({
+      id: r.id,
+      body: r.body,
+      due_date: r.due_date ?? null,
+      ageDays: r.age,
+    });
+    const postponeCounts = new Map((postponedRows.results ?? []).map((r) => [r.record_id, r.n]));
+    const driftTargets: FollowupTarget[] = (postponedRows.results ?? [])
+      .filter((r) => !overdueRows.results?.some((o) => o.id === r.record_id) && !dueRows.results?.some((d) => d.id === r.record_id))
+      .map((r) => ({ id: r.record_id, body: "", postponeCount: r.n }));
+    // Bodies for drift targets (they're plan records — fetch titles).
+    const driftWithBodies: FollowupTarget[] = [];
+    for (const d of driftTargets) {
+      const row = await env.DB.prepare("SELECT body FROM records WHERE id = ?").bind(d.id).first<{ body: string }>();
+      if (row) driftWithBodies.push({ ...d, body: row.body, postponeCount: postponeCounts.get(d.id) ?? 3 });
+    }
+
+    const sent = new Set((sentRows.results ?? []).map((r) => `${r.target_id}:${r.kind}:${day}`));
+    const items = selectFollowups({
+      day,
+      nowMinutes: norm,
+      quiet: { start: 21 * 60, end: 7 * 60 },
+      maxItems: 5,
+      sent,
+      overdue: (overdueRows.results ?? []).map(asTarget),
+      dueToday: (dueRows.results ?? []).map(asTarget),
+      doneToday: new Set((doneRows.results ?? []).map((r) => r.record_id)),
+      drift: driftWithBodies,
+      stale: (staleRows.results ?? []).map(asTarget),
+      postponeThreshold: 3,
+    });
+
+    if (!items.length) {
+      await finishRun(env.DB, "followups", day, "quiet");
+      return "quiet: nothing to follow up";
+    }
+
+    const nowIso = new Date().toISOString();
+    for (const item of items) {
+      await env.DB
+        .prepare("INSERT OR IGNORE INTO followups (target_id, kind, day, created_at) VALUES (?, ?, ?, ?)")
+        .bind(item.target_id, item.kind, day, nowIso)
+        .run();
+    }
+    await sendText(env, chatId, composeFollowupMessage(items, day));
+    await finishRun(env.DB, "followups", day, "sent");
+    return `sent ${items.length} follow-up(s) to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "followups", day);
+    throw e;
+  }
+}
+
+// M3: AI/tech discovery briefing. Sources: Hacker News top stories (free,
+// no-key API) + the user's tallied interests (M4) as the relevance filter.
+async function runDiscovery(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const today = todayIST();
+  if (!(await claimRun(env.DB, "discovery", today, force))) return `skipped: discovery already ran on ${today}`;
+
+  const interests = await env.DB
+    .prepare("SELECT topic, count FROM interests ORDER BY count DESC, last_seen DESC LIMIT 8")
+    .all<{ topic: string; count: number }>();
+  const interestLine = (interests.results ?? [])
+    .map((r) => `- ${r.topic} (asked ${r.count}×)`)
+    .join("\n");
+
+  const idsRes = await fetch("https://hacker-news.firebaseio.com/v0/topstories.json");
+  if (!idsRes.ok) return `failed: HN ${idsRes.status}`;
+  const ids = ((await idsRes.json()) as number[]).slice(0, 25);
+  const items = await Promise.all(
+    ids.map(async (id) => {
+      const r = await fetch(`https://hacker-news.firebaseio.com/v0/item/${id}.json`);
+      return r.ok ? ((await r.json()) as { title?: string; url?: string; score?: number; text?: string }) : null;
+    }),
+  );
+  const stories = items
+    .filter((i): i is NonNullable<typeof i> => !!i?.title)
+    .map((i) => ({ title: i.title!, url: i.url }));
+
+  // Opportunity radar (Phase 6): rank stories against tracked interests so
+  // matched items reach the model first. Pure function, tested.
+  const interestNames = (interests.results ?? []).map((r) => r.topic);
+  const ranked = rankByInterests(stories, interestNames);
+  const headlines = ranked
+    .map((m, n) => `${n + 1}. ${m.item.title}${m.item.url ? ` — ${m.item.url}` : ""}${m.matched.length ? ` [interest: ${m.matched.join(", ")}]` : ""}`)
+    .join("\n");
+
+  const messages = [
+    {
+      role: "system",
+      content:
+        "You write a short daily tech/AI discovery briefing for one personal user. " +
+        "Select ONLY items genuinely relevant to the stated interests (or clearly major AI/tech news if no interests). " +
+        "Plain text, no markdown. Max 6 items, one line each: what it is and why it matters. " +
+        "Do not invent stories — only use the numbered list provided. If nothing fits, say so.",
+    },
+    {
+      role: "user",
+      content: `Date: ${today}\n\nUser's tracked interests:\n${interestLine || "(none yet)"}\n\nTop stories:\n${headlines}`,
+    },
+  ];
+
+  try {
+    const resp = await callLLM(env, messages);
+    const text = resp.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      await releaseRun(env.DB, "discovery", today);
+      return `failed: empty LLM response`;
+    }
+    await sendText(env, chatId, `ORBIT discovery — ${today}\n\n${text}`);
+    // Store the last discovery so /discover can replay it without a model call.
+    await env.DB
+      .prepare("INSERT INTO meta (key, value) VALUES ('last_discovery', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+      .bind(text, text)
+      .run();
+    await finishRun(env.DB, "discovery", today, "sent");
+    return `sent to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "discovery", today);
+    return `failed: ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+async function runBriefing(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet"; // never messaged yet
+  const chatId = Number(home.value);
+  const today = todayIST();
+  if (!(await claimRun(env.DB, "briefing", today, force))) return `skipped: briefing already ran on ${today}`;
+
+  try {
+    const active = await listRecords(env.DB, undefined, "active", 30);
+    const due = await env.DB
+      .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND due_date IS NOT NULL AND status = 'active' ORDER BY due_date ASC LIMIT 10")
+      .all();
+
+    const dueLines = (due.results ?? [])
+      .map((r) => {
+        const overdue = (r.due_date as string) < today ? "  [OVERDUE]" : "";
+        return `- ${r.due_date}: ${r.body} (${r.id})${overdue}`;
+      })
+      .join("\n");
+
+    // Deterministic schedule block — composed in code, never by the model.
+    const schedules = await loadSchedules(env.DB, "active");
+    const exceptions = await loadExceptions(env.DB, today, today);
+    const modes = await loadModes(env.DB);
+    const dayBlock = composeDay(schedules, exceptions, modes, today);
+
+    // Priority engine + decision journal context (Phase 2 + 5).
+    const fd = await loadFocusData(env, today);
+    const focusBlock = focusLines(fd.focus, 3, 0);
+    const decisionsDue = await env.DB
+      .prepare("SELECT id, decision, expected FROM decisions WHERE outcome IS NULL AND review_on <= ? ORDER BY review_on ASC LIMIT 5")
+      .bind(today)
+      .all<{ id: string; decision: string; expected: string | null }>();
+    const decisionLines = (decisionsDue.results ?? [])
+      .map((d) => `- ${d.id}: ${d.decision}${d.expected ? ` (expected: ${d.expected})` : ""}`)
+      .join("\n");
+
+    const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
+      {
+        role: "user",
+        content:
+          `Write today's operations briefing (${today}, Asia/Kolkata). Be concrete and short — max 8 lines. ` +
+          `Cover: top priorities, upcoming deadlines, anything that needs attention. Do not invent items; ` +
+          `use only what is given. The schedule block below is already shown to the user — do not repeat it, ` +
+          `but DO mention if a priority conflicts with it. Mention decisions due for review at the end.\n\n` +
+          `SCHEDULE (verbatim):\n${dayBlock}\n\n` +
+          `RANKED FOCUS (scores from the priority engine, already explained — summarize, don't re-explain):\n${focusBlock || "(none)"}\n\n` +
+          `Decisions due for review:\n${decisionLines || "(none)"}\n\n` +
+          `Active records:\n${fmtRows(active)}\nUpcoming commitments:\n${dueLines || "(none)"}`,
+      },
+    ];
+
+    const resp = await callLLM(env, messages);
+    const text = resp.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      await releaseRun(env.DB, "briefing", today);
+      return `failed: empty LLM response (${JSON.stringify(resp).slice(0, 200)})`;
+    }
+    await sendText(env, chatId, `ORBIT briefing — ${today}\n\n${dayBlock}\n\n${text}`);
+    await finishRun(env.DB, "briefing", today, "sent");
+    return `sent to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "briefing", today);
+    throw e;
+  }
+}
+
+// ---------- Proactive intelligence (Phase 5) ----------
+
+// Deterministic morning check (06:00 IST): overdue escalation, stalled
+// projects, tomorrow's conflicts, decisions due. NO model call — structure
+// and content are computed, so it costs nothing and can't hallucinate.
+async function runProactive(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const today = todayIST();
+  if (!(await claimRun(env.DB, "proactive", today, force))) return `skipped: proactive already ran on ${today}`;
+
+  try {
+    const fd = await loadFocusData(env, today);
+    const tomorrow = addDays(today, 1);
+    const ctx = await dayContext(env, today);
+    const tomorrowCtx = await dayContext(env, tomorrow);
+
+    const lines: string[] = [];
+    if (fd.overdue.length) {
+      lines.push("OVERDUE — needs a decision today:");
+      for (const o of fd.overdue.slice(0, 5)) lines.push(`- ${o.due_date}: ${o.body} (${o.id})`);
+    }
+    if (fd.stalledProjects.length) {
+      lines.push("", "Stalled projects (>7d quiet):");
+      for (const p of fd.stalledProjects) lines.push(`- ${p.body} — ${p.stalled_days}d (${p.id})`);
+    }
+    const conflicts = findConflictsInBlock(ctx.dayBlock);
+    if (conflicts.length) {
+      lines.push("", "Today's conflicts:");
+      for (const c of conflicts) lines.push(`- ${c}`);
+    }
+    const tomorrowConflicts = findConflictsInBlock(tomorrowCtx.dayBlock);
+    if (tomorrowConflicts.length) {
+      lines.push("", `Conflicts tomorrow (${tomorrow}):`);
+      for (const c of tomorrowConflicts) lines.push(`- ${c}`);
+    }
+    if (fd.decisionsDue) {
+      lines.push("", `Decisions due for review: ${fd.decisionsDue} (/review)`);
+    }
+
+    if (!lines.length) {
+      await finishRun(env.DB, "proactive", today, "quiet");
+      return "quiet: nothing needs attention";
+    }
+    await sendText(env, chatId, `ORBIT check — ${today}\n\n${lines.join("\n")}`);
+    await finishRun(env.DB, "proactive", today, "sent");
+    return `sent to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "proactive", today);
+    throw e;
+  }
+}
+
+/** Pull "! CONFLICT: …" lines out of a composeDay block. */
+function findConflictsInBlock(dayBlock: string): string[] {
+  return dayBlock.split("\n").filter((l) => l.startsWith("! CONFLICT:")).map((l) => l.slice(2));
+}
+
+// Weekly review (Sunday 20:00 IST): deterministic stats + one model call
+// (1 LLM request/week — well inside the free quota).
+async function runWeekly(env: Env, force = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const today = todayIST();
+  if (!(await claimRun(env.DB, "weekly", today, force))) return `skipped: weekly already ran on ${today}`;
+
+  try {
+    const weekAgo = addDays(today, -7);
+    const [added, done, overdue, reviewed, openDec, memCount, planRows] = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE created_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'done' AND updated_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ?").bind(today).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NOT NULL AND reviewed_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM decisions WHERE outcome IS NULL").first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM memory WHERE status = 'active'").first<{ n: number }>(),
+      env.DB.prepare(
+        `SELECT pi.status, pi.effort_minutes, pi.actual_minutes FROM plan_items pi
+         JOIN plans p ON p.id = pi.plan_id WHERE p.date >= ?`,
+      )
+        .bind(weekAgo)
+        .all<PlanItemStat>(),
+    ]);
+    const planStats = plannedVsCompleted(planRows.results ?? []);
+
+    const overdueRows = await env.DB
+      .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ? ORDER BY due_date ASC LIMIT 8")
+      .bind(today)
+      .all<{ id: string; body: string; due_date: string }>();
+    const overdueLines = (overdueRows.results ?? [])
+      .map((r) => `- ${r.due_date}: ${r.body} (${r.id})`)
+      .join("\n");
+
+    const weekStats =
+      `Week ${weekAgo} → ${today}\n` +
+      `records added: ${added} · commitments closed: ${done} · overdue open: ${overdue}\n` +
+      `plan items: ${planStats.planned} planned · ${planStats.done} done · ${planStats.postponed} postponed` +
+      `${planStats.completionRate != null ? ` · ${planStats.completionRate}% completion` : ""}\n` +
+      `decisions reviewed: ${reviewed} · decisions open: ${openDec} · memory items: ${memCount}`;
+
+    const messages = [
+      { role: "system", content: SYSTEM_PROMPT },
+      {
+        role: "user",
+        content:
+          `Write a short weekly review (max 8 lines, plain text). Cover: what got done, what slipped and why it might ` +
+          `have, and one concrete focus for next week. This is your INTERPRETATION — do NOT invent events or numbers; ` +
+          `use only the measured stats and overdue list below. If the week was quiet, say so plainly.\n\n${weekStats}\n\nOverdue open:\n${overdueLines || "(none)"}`,
+      },
+    ];
+    const resp = await callLLM(env, messages);
+    const text = resp.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      await releaseRun(env.DB, "weekly", today);
+      return "failed: empty LLM response";
+    }
+    await sendText(env, chatId, `ORBIT weekly review\n\nMEASURED\n${weekStats}\n\nINTERPRETATION (model)\n${text}`);
+    await finishRun(env.DB, "weekly", today, "sent");
+    return `sent to ${chatId}`;
+  } catch (e) {
+    await releaseRun(env.DB, "weekly", today);
+    throw e;
+  }
+}
+
+// ---------- Entry ----------
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/health") {
+      return new Response("ok");
+    }
+
+    // Manual briefing trigger for testing: /internal/briefing?key=<BRIEFING_KEY>[&force=1]
+    if (request.method === "GET" && url.pathname === "/internal/briefing") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      try {
+        const result = await runBriefing(env, url.searchParams.get("force") === "1");
+        return new Response(`briefing done: ${result}`);
+      } catch (e) {
+        return new Response(`briefing failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // Manual discovery trigger for testing: /internal/discovery?key=<BRIEFING_KEY>[&force=1]
+    if (request.method === "GET" && url.pathname === "/internal/discovery") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      try {
+        const result = await runDiscovery(env, url.searchParams.get("force") === "1");
+        return new Response(`discovery done: ${result}`);
+      } catch (e) {
+        return new Response(`discovery failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // Manual proactive/weekly/followups triggers: /internal/proactive|weekly|followups?key=…[&force=1]
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/internal/proactive" || url.pathname === "/internal/weekly" || url.pathname === "/internal/followups")
+    ) {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const job = url.pathname.endsWith("proactive")
+        ? runProactive
+        : url.pathname.endsWith("followups")
+          ? runFollowups
+          : runWeekly;
+      try {
+        const result = await job(env, url.searchParams.get("force") === "1");
+        return new Response(`${url.pathname.slice(10)} done: ${result}`);
+      } catch (e) {
+        return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // View debug endpoint: /internal/view?cmd=status|today|week|projects|focus|schedule|memory|review|plan
+    if (request.method === "GET" && url.pathname === "/internal/view") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const cmd = url.searchParams.get("cmd") ?? "status";
+      try {
+        const text =
+          cmd === "schedule"
+            ? await scheduleOverview(env)
+            : cmd === "memory"
+              ? await memoryOverview(env)
+              : cmd === "review"
+                ? await reviewOverview(env)
+                : cmd === "plan"
+                  ? await planViewFor(env, url.searchParams.get("date") ?? todayIST())
+                  : cmd === "mission"
+                    ? (await missionViewFor(env)).text
+                    : cmd === "stats"
+                      ? await statsView(env)
+                      : await missionControlView(env, cmd);
+        return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8" } });
+      } catch (e) {
+        return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // Plan exercise endpoint (tests plan_day's full deterministic path without
+    // the model): /internal/plan?key=…[&date=…][&revise=1][&reason=…][&from_time=…]
+    if (request.method === "GET" && url.pathname === "/internal/plan") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const args: Record<string, unknown> = {};
+      if (url.searchParams.get("date")) args.date = url.searchParams.get("date");
+      if (url.searchParams.get("revise") === "1") args.revise = true;
+      if (url.searchParams.get("reason")) args.reason = url.searchParams.get("reason");
+      if (url.searchParams.get("from_time")) args.from_time = url.searchParams.get("from_time");
+      if (url.searchParams.get("window_start")) args.window_start = url.searchParams.get("window_start");
+      if (url.searchParams.get("window_end")) args.window_end = url.searchParams.get("window_end");
+      try {
+        // Optional item status transition (tests update_plan_item without the model).
+        if (url.searchParams.get("item")) {
+          const text = await updatePlanItem(env, {
+            item_id: Number(url.searchParams.get("item")),
+            status: url.searchParams.get("item_status") ?? "done",
+            note: url.searchParams.get("note"),
+          });
+          return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8" } });
+        }
+        const text = await planDay(env, args, "internal:test");
+        return new Response(text, { headers: { "content-type": "text/plain; charset=utf-8" } });
+      } catch (e) {
+        return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // Real-whisper smoke test (no Telegram needed):
+    //   POST /internal/voice-test?key=<BRIEFING_KEY>
+    //   body: {"audio_base64": "<base64 audio bytes>", "mime": "audio/wav"}
+    // Proves the Workers AI binding + model + transcriber plumbing end to end.
+    if (request.method === "POST" && url.pathname === "/internal/voice-test") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+      let audioBase64: unknown;
+      let mime: string | undefined;
+      try {
+        const body = (await request.json()) as { audio_base64?: unknown; mime?: unknown };
+        audioBase64 = body.audio_base64;
+        mime = typeof body.mime === "string" ? body.mime : undefined;
+      } catch {
+        return json({ ok: false, error: "body must be JSON" }, 400);
+      }
+      if (typeof audioBase64 !== "string" || !audioBase64) {
+        return json({ ok: false, error: "audio_base64 (base64 string) is required" }, 400);
+      }
+      try {
+        const bytes = base64ToArrayBuffer(audioBase64);
+        const t0 = Date.now();
+        const result = await createWorkersAiWhisper(env.AI).transcribe(bytes, { mime });
+        return json({
+          ok: true,
+          text: result.text,
+          language: result.language ?? null,
+          bytes: bytes.byteLength,
+          ms: Date.now() - t0,
+        });
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
+      }
+    }
+
+    // Task-ledger smoke test (no LLM needed):
+    //   POST /internal/task-test?key=<BRIEFING_KEY>
+    //   body: {"action":"system_info","params":{},"reason":"e2e"}
+    // Creates a real task through the same createTask path the model tool uses.
+    if (request.method === "POST" && url.pathname === "/internal/task-test") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) return new Response("forbidden", { status: 403 });
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      let action: unknown;
+      let params: unknown;
+      let reason: unknown;
+      try {
+        const body = (await request.json()) as { action?: unknown; params?: unknown; reason?: unknown };
+        action = body.action;
+        params = body.params;
+        reason = body.reason;
+      } catch {
+        return json({ ok: false, error: "body must be JSON" }, 400);
+      }
+      // Route to the requester's home chat so completion notices land there.
+      const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+      const chatId = home ? Number(home.value) : 0;
+      const res = await createTask(
+        env,
+        { action: String(action ?? ""), params: (params as Record<string, unknown>) ?? {} },
+        "internal:test",
+        chatId,
+        typeof reason === "string" ? reason : "internal test",
+      );
+      return json(res, res.ok ? 200 : 400);
+    }
+
+    // Health snapshot for external guards / debugging (key-protected):
+    //   GET /internal/status?key=<BRIEFING_KEY>
+    if (request.method === "GET" && url.pathname === "/internal/status") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) return new Response("forbidden", { status: 403 });
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      try {
+        const lastRun = await env.DB.prepare("SELECT value FROM meta WHERE key = 'watchtower_last_run'").first<{ value: string }>();
+        const estop = await getEstop(env);
+        const monitors = await env.DB.prepare("SELECT COUNT(*) AS n FROM monitors WHERE status = 'active'").first<{ n: number }>();
+        const tasks = await env.DB.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('QUEUED','RUNNING','WAITING_FOR_DEVICE','WAITING_FOR_APPROVAL')").first<{ n: number }>();
+        const autoRuns = await env.DB.prepare("SELECT COUNT(*) AS n FROM automation_runs WHERE status IN ('DISPATCHED','RUNNING')").first<{ n: number }>();
+        const lastVoice = await env.DB.prepare("SELECT created_at FROM voice_notes ORDER BY created_at DESC LIMIT 1").first<{ created_at: string }>();
+        const dvoiceToday = await env.DB
+          .prepare("SELECT COUNT(*) AS n FROM device_voice WHERE created_at >= ?")
+          .bind(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`)
+          .first<{ n: number }>();
+        return json({
+          ok: true,
+          time: new Date().toISOString(),
+          watchtower_last_run: lastRun?.value ?? null,
+          monitors_active: monitors?.n ?? 0,
+          auto_runs_open: autoRuns?.n ?? 0,
+          tasks_open: tasks?.n ?? 0,
+          last_voice_note: lastVoice?.created_at ?? null,
+          device_voice_today: dvoiceToday?.n ?? 0,
+          estop: estop.active,
+        });
+      } catch (e) {
+        return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
+      }
+    }
+
+    // ---------- Automation (ORBIT 4.0 Phase 5) ----------
+
+    // n8n result callback: the n8n workflow POSTs {run_id, status, detail}
+    // with header x-orbit-callback-token after it finishes. The token is the
+    // only credential — compare constant-time; runs transition exactly once.
+    if (request.method === "POST" && url.pathname === "/internal/n8n-callback") {
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (!env.N8N_CALLBACK_TOKEN) return json({ ok: false, error: "callback not configured" }, 503);
+      const provided = request.headers.get("x-orbit-callback-token") ?? "";
+      if (!provided || !hashEquals(provided, env.N8N_CALLBACK_TOKEN)) return json({ ok: false, error: "forbidden" }, 401);
+      let body: { run_id?: unknown; status?: unknown; detail?: unknown };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return json({ ok: false, error: "invalid JSON" }, 400);
+      }
+      const runId = typeof body.run_id === "string" ? body.run_id : "";
+      const statusRaw = typeof body.status === "string" ? body.status : "";
+      const mapped = mapCallbackStatus(statusRaw);
+      if (!runId || !mapped) return json({ ok: false, error: "run_id and a known status are required" }, 400);
+      const run = await env.DB
+        .prepare("SELECT id, kind, target, chat_id, status FROM automation_runs WHERE id = ? AND kind = 'n8n'")
+        .bind(runId)
+        .first<{ id: string; kind: AutoKind; target: string; chat_id: number; status: AutoStatus }>();
+      if (!run) return json({ ok: false, error: "unknown n8n run" }, 404);
+      const detail = typeof body.detail === "string" && body.detail ? body.detail.slice(0, 300) : mapped.detail;
+      const transitioned = await finishAutoRun(env, run, mapped.status, statusRaw.toLowerCase(), detail);
+      await audit(env, "system:n8n", "auto_callback", undefined, runId, `${statusRaw} → ${mapped.status}${transitioned ? "" : " (already terminal)"}`);
+      return json({ ok: true, transitioned });
+    }
+
+    // ---------- Device agent API (ORBIT 4.0 Phase 2) ----------
+    // Auth model: pairing exchanges a short code for a 256-bit bearer token
+    // (shown once, stored only as sha256). Poll/complete require the bearer.
+
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    // POST /device/pair { code, name, platform } → { device_id, token } (token once)
+    if (request.method === "POST" && url.pathname === "/device/pair") {
+      let body: { code?: unknown; name?: unknown; platform?: unknown };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonRes({ ok: false, error: "body must be JSON" }, 400);
+      }
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      const name = typeof body.name === "string" ? body.name.trim().slice(0, 32) : "desktop";
+      const platform = typeof body.platform === "string" ? body.platform.slice(0, 64) : null;
+      const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'pairing'").first<{ value: string }>();
+      if (!row) return jsonRes({ ok: false, error: "no pairing code requested — run /pair <name> in Telegram first" }, 403);
+      let expected = "";
+      let issuedAt = 0;
+      try {
+        const p = JSON.parse(row.value) as { code: string; created: string };
+        expected = p.code;
+        issuedAt = Date.parse(p.created);
+      } catch {
+        return jsonRes({ ok: false, error: "pairing record corrupt" }, 500);
+      }
+      // 10-minute TTL, single-use (row deleted on success or wrong-code burn).
+      if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > 10 * 60 * 1000 || !hashEquals(code, expected)) {
+        await env.DB.prepare("DELETE FROM meta WHERE key = 'pairing'").run();
+        await audit(env, "device", "pairing_failed", undefined, undefined, `ip ${request.headers.get("cf-connecting-ip") ?? "?"}`);
+        return jsonRes({ ok: false, error: "invalid or expired pairing code" }, 403);
+      }
+      await env.DB.prepare("DELETE FROM meta WHERE key = 'pairing'").run(); // single-use
+      const token = generateDeviceToken();
+      const tokenHash = await hashToken(token);
+      const deviceId = await nextId(env.DB, "dev");
+      await env.DB
+        .prepare(
+          "INSERT INTO devices (id, name, token_hash, status, platform, paired_at) VALUES (?, ?, ?, 'active', ?, ?)",
+        )
+        .bind(deviceId, name, tokenHash, platform, new Date().toISOString())
+        .run();
+      await audit(env, "device", "paired", undefined, deviceId, `${name} (${platform ?? "?"})`);
+      // token returned exactly once — never retrievable again.
+      return jsonRes({ ok: true, device_id: deviceId, token, server: url.origin });
+    }
+
+    // Shared bearer auth for poll/complete.
+    const authDevice = async (): Promise<{ id: string; name: string } | null> => {
+      const auth = request.headers.get("authorization") ?? "";
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      if (!token) return null;
+      const hash = await hashToken(token);
+      const dev = await env.DB
+        .prepare("SELECT id, name FROM devices WHERE token_hash = ? AND status = 'active'")
+        .bind(hash)
+        .first<{ id: string; name: string }>();
+      return dev ?? null;
+    };
+
+    // POST /device/poll → { estop, tasks: [{id, action, params}] }
+    // Claims due tasks atomically (QUEUED→RUNNING) and heartbeats last_seen.
+    if (request.method === "POST" && url.pathname === "/device/poll") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+      await env.DB
+        .prepare("UPDATE devices SET last_seen_at = ?, last_ip = ? WHERE id = ?")
+        .bind(new Date().toISOString(), request.headers.get("cf-connecting-ip") ?? null, device.id)
+        .run();
+      // Expire anything past its window before claiming.
+      const expired = await env.DB
+        .prepare("UPDATE tasks SET status = 'EXPIRED', error = 'expired', updated_at = ? WHERE status IN ('QUEUED','WAITING_FOR_DEVICE','WAITING_FOR_APPROVAL') AND expires_at <= ? RETURNING id")
+        .bind(new Date().toISOString(), new Date().toISOString())
+        .all<{ id: string }>();
+      for (const t of expired.results ?? []) await audit(env, "system", "task_expired", t.id, device.id);
+      await recoverStaleClaims(env);
+      const claimed = await claimTasks(env, device.id);
+      const estop = await getEstop(env);
+      return jsonRes({
+        ok: true,
+        device_id: device.id,
+        estop: estop.active,
+        tasks: claimed.map((t) => ({
+          id: t.id,
+          action: t.action,
+          params: JSON.parse(t.params_json) as Record<string, unknown>,
+        })),
+      });
+    }
+
+    // POST /device/heartbeat { task_id } → refresh claimed_at for a RUNNING
+    // task this device owns. Long executions (agent runs) ping every ~30s so
+    // stale-claim recovery never requeues work that is still alive; a dead
+    // device stops pinging and its claim is recovered as before.
+    if (request.method === "POST" && url.pathname === "/device/heartbeat") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+      let taskId = "";
+      try {
+        taskId = String(((await request.json()) as { task_id?: unknown }).task_id ?? "");
+      } catch {
+        return jsonRes({ ok: false, error: "body must be JSON" }, 400);
+      }
+      const updated = await env.DB
+        .prepare("UPDATE tasks SET claimed_at = ?, updated_at = ? WHERE id = ? AND status = 'RUNNING' AND device_id = ? RETURNING id")
+        .bind(new Date().toISOString(), new Date().toISOString(), taskId, device.id)
+        .first<{ id: string }>();
+      return jsonRes(updated ? { ok: true, task_id: taskId } : { ok: false, error: "not a running task of this device" });
+    }
+
+    // POST /device/complete { task_id, result } → VERIFYING → verified → COMPLETED/FAILED
+    if (request.method === "POST" && url.pathname === "/device/complete") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+      let body: { task_id?: unknown; result?: unknown };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonRes({ ok: false, error: "body must be JSON" }, 400);
+      }
+      const taskId = typeof body.task_id === "string" ? body.task_id : "";
+      if (!taskId) return jsonRes({ ok: false, error: "task_id required" }, 400);
+      const outcome = await completeTask(env, taskId, device.id, body.result);
+      // Completion notice goes back to the requesting chat (best effort).
+      if (outcome.status === "COMPLETED" || outcome.status === "FAILED") {
+        const task = await env.DB
+          .prepare("SELECT chat_id, action FROM tasks WHERE id = ?")
+          .bind(taskId)
+          .first<{ chat_id: number | null; action: string }>();
+        if (task?.chat_id) {
+          const notice =
+            outcome.status === "COMPLETED"
+              ? `✅ ${taskId} ${task.action} — ${outcome.detail}`
+              : `❌ ${taskId} ${task.action} FAILED — ${outcome.detail}`;
+          await sendText(env, task.chat_id, notice).catch(() => {});
+        }
+      }
+      return jsonRes({ ok: outcome.ok, status: outcome.status, detail: outcome.detail });
+    }
+
+    // POST /device/voice (ORBIT 4.0 Phase 6): the desktop's push-to-talk
+    // upload. Raw WAV body + x-orbit-utterance (client idempotency key) +
+    // optional x-orbit-duration advisory. Same fail-closed transcription rules
+    // as Telegram voice, routed through the same handleMessage pipeline; the
+    // replies it sends are captured (AsyncLocalStorage) and returned so the
+    // device can speak them. Audio bytes are discarded after transcription —
+    // device_voice keeps metadata/transcript/reply only (spec retention rule).
+    if (request.method === "POST" && url.pathname === "/device/voice") {
+      const device = await authDevice();
+      if (!device) return jsonRes({ ok: false, error: "unauthorized" }, 401);
+
+      const utteranceId = (request.headers.get("x-orbit-utterance") ?? "").trim();
+      if (!DEVICE_UTTERANCE_RE.test(utteranceId)) {
+        await audit(env, "device", "voice_rejected", undefined, device.id, "missing/invalid x-orbit-utterance header");
+        return jsonRes({ ok: false, error: "x-orbit-utterance header required (8-64 chars of [A-Za-z0-9_-])" }, 400);
+      }
+      const advisoryRaw = Number(request.headers.get("x-orbit-duration"));
+      const advisorySec = Number.isFinite(advisoryRaw) && advisoryRaw > 0 ? advisoryRaw : null;
+      const bytes = await request.arrayBuffer();
+
+      const v = validateDeviceUtterance({
+        utteranceId,
+        bytes,
+        contentType: request.headers.get("content-type"),
+        advisorySec,
+      });
+      if (!v.ok) {
+        // Record the rejection (best effort) so limits stay auditable.
+        await env.DB
+          .prepare(
+            "INSERT INTO device_voice (id, device_id, utterance_id, status, duration_sec, size_bytes, error, created_at, processed_at) VALUES (?, ?, ?, 'failed', NULL, ?, ?, ?, ?) ON CONFLICT(utterance_id) DO NOTHING",
+          )
+          .bind(
+            await nextId(env.DB, "dvoice"),
+            device.id,
+            utteranceId,
+            bytes.byteLength,
+            v.detail,
+            new Date().toISOString(),
+            new Date().toISOString(),
+          )
+          .run()
+          .catch(() => undefined);
+        await audit(env, "device", "voice_rejected", undefined, device.id, `${utteranceId}: ${v.detail}`);
+        return jsonRes({ ok: false, error: v.detail, reply: v.reply }, 400);
+      }
+
+      // Routing context: the home chat (never fall back to 0) and the
+      // primary allowlisted user — a voice turn is always the owner's turn.
+      const home = await env.DB
+        .prepare("SELECT value FROM meta WHERE key = 'home_chat'")
+        .first<{ value: string }>();
+      const homeChat = home ? Number(home.value) : NaN;
+      if (!Number.isFinite(homeChat) || homeChat === 0) {
+        return jsonRes(
+          {
+            ok: false,
+            error: "no home chat configured",
+            reply: "ORBIT has no home chat yet — send /start to the bot on Telegram first.",
+          },
+          409,
+        );
+      }
+      const userId = Number(env.ALLOWED_USERS.split(",")[0]?.trim());
+      if (!Number.isFinite(userId)) {
+        return jsonRes({ ok: false, error: "ALLOWED_USERS is not configured" }, 500);
+      }
+
+      // Dedup: one pipeline run per utterance id. A retry after a lost
+      // response gets the stored result instead of a second transcription.
+      const claimed = await env.DB
+        .prepare(
+          "INSERT INTO device_voice (id, device_id, utterance_id, status, duration_sec, size_bytes, created_at) VALUES (?, ?, ?, 'queued', ?, ?, ?) ON CONFLICT(utterance_id) DO NOTHING RETURNING id",
+        )
+        .bind(await nextId(env.DB, "dvoice"), device.id, utteranceId, v.durationSec, bytes.byteLength, new Date().toISOString())
+        .first<{ id: string }>();
+      if (!claimed) {
+        const row = await env.DB
+          .prepare("SELECT status, transcript, language, reply, task_ids, error FROM device_voice WHERE utterance_id = ?")
+          .bind(utteranceId)
+          .first<{
+            status: string;
+            transcript: string | null;
+            language: string | null;
+            reply: string | null;
+            task_ids: string | null;
+            error: string | null;
+          }>();
+        if (row?.status === "done") {
+          return jsonRes({
+            ok: true,
+            utterance_id: utteranceId,
+            duplicate: true,
+            status: "done",
+            transcript: row.transcript ?? "",
+            language: row.language,
+            reply: row.reply ?? "",
+            task_ids: parseStoredTaskIds(row.task_ids),
+          });
+        }
+        if (row?.status === "failed") {
+          return jsonRes({
+            ok: false,
+            utterance_id: utteranceId,
+            duplicate: true,
+            status: "failed",
+            error: row.error ?? "failed",
+            reply: row.reply ?? "",
+          });
+        }
+        // Still processing: the original request owns this run — never start
+        // a second transcription of the same utterance.
+        return jsonRes({ ok: true, utterance_id: utteranceId, duplicate: true, status: "processing" });
+      }
+
+      // Persist the terminal state exactly once per utterance.
+      const finishRow = (fields: {
+        status: "done" | "failed";
+        transcript: string | null;
+        language: string | null;
+        reply: string | null;
+        error: string | null;
+        taskIds: string[];
+      }) =>
+        env.DB
+          .prepare(
+            "UPDATE device_voice SET status = ?, transcript = ?, language = ?, reply = ?, error = ?, task_ids = ?, processed_at = ? WHERE utterance_id = ?",
+          )
+          .bind(
+            fields.status,
+            fields.transcript,
+            fields.language,
+            fields.reply,
+            fields.error,
+            JSON.stringify(fields.taskIds),
+            new Date().toISOString(),
+            utteranceId,
+          )
+          .run();
+
+      // Transcribe (Workers AI whisper — separate free pool from OpenRouter;
+      // the bytes are discarded the moment this returns).
+      type TranscribeResult =
+        | { ok: true; outcome: ReturnType<typeof transcriptionOutcome> }
+        | { ok: false; error: string };
+      const transcribed: TranscribeResult = await (async () => {
+        try {
+          const raw = await withRetry(() => createWorkersAiWhisper(env.AI).transcribe(bytes), 2);
+          return { ok: true as const, outcome: transcriptionOutcome(raw) };
+        } catch (e) {
+          return { ok: false as const, error: e instanceof Error ? e.message : String(e) };
+        }
+      })();
+
+      if (!transcribed.ok) {
+        const err = transcribed.error;
+        const reply = "Couldn't transcribe that recording — speech recognition failed. Try again, or type your message.";
+        await finishRow({
+          status: "failed",
+          transcript: null,
+          language: null,
+          reply,
+          error: err.slice(0, 300),
+          taskIds: [],
+        });
+        await audit(env, "device", "voice_failed", undefined, device.id, `${utteranceId}: ${err.slice(0, 120)}`);
+        return jsonRes({ ok: false, utterance_id: utteranceId, error: err.slice(0, 300), reply });
+      }
+
+      const outcome = transcribed.outcome;
+      if (!outcome.proceed) {
+        // Empty/noise transcript: fail closed — no LLM call, nothing captured.
+        await finishRow({
+          status: "failed",
+          transcript: null,
+          language: null,
+          reply: outcome.reply,
+          error: outcome.detail,
+          taskIds: [],
+        });
+        await audit(env, "device", "voice_failed", undefined, device.id, `${utteranceId}: ${outcome.detail}`);
+        return jsonRes({ ok: false, utterance_id: utteranceId, error: outcome.detail, reply: outcome.reply });
+      }
+
+      // Same pipeline as typed messages: tools, smart capture, approvals, and
+      // the prompt's voice rule (heard dates are confirmed, never trusted).
+      // Replies are captured passively — Telegram still receives them. The
+      // route error travels out as the capture value (a closure assignment
+      // would be invisible to TypeScript's control-flow analysis).
+      const routeStartIso = new Date().toISOString();
+      const route = await withReplyCapture(async (): Promise<string | null> => {
+        try {
+          await handleMessage(env, homeChat, userId, wrapTranscript(outcome.text, outcome.language));
+          return null;
+        } catch (e) {
+          return e instanceof Error ? e.message : String(e);
+        }
+      });
+      const routeError = route.value;
+      const reply = joinReplies(route.replies);
+
+      // Tasks created while this utterance was handled (best-effort attribution
+      // by time window: a concurrent Telegram task can only be reported here
+      // too — never hidden from its own chat).
+      const newTasks = await env.DB
+        .prepare("SELECT id FROM tasks WHERE chat_id = ? AND created_at >= ? ORDER BY created_at")
+        .bind(homeChat, routeStartIso)
+        .all<{ id: string }>();
+      const taskIds = (newTasks.results ?? []).map((t) => t.id);
+
+      if (routeError) {
+        const spoken = reply || "ORBIT hit an error running that — check Telegram for details.";
+        await finishRow({
+          status: "failed",
+          transcript: outcome.text,
+          language: outcome.language ?? null,
+          reply: spoken,
+          error: routeError.slice(0, 300),
+          taskIds,
+        });
+        await audit(env, "device", "voice_failed", undefined, device.id, `${utteranceId}: route ${routeError.slice(0, 120)}`);
+        return jsonRes({
+          ok: false,
+          utterance_id: utteranceId,
+          status: "failed",
+          transcript: outcome.text,
+          language: outcome.language ?? null,
+          reply: spoken,
+          error: routeError.slice(0, 300),
+          task_ids: taskIds,
+        });
+      }
+
+      await finishRow({
+        status: "done",
+        transcript: outcome.text,
+        language: outcome.language ?? null,
+        reply,
+        error: null,
+        taskIds,
+      });
+      await audit(
+        env,
+        "device",
+        "voice_utterance",
+        undefined,
+        device.id,
+        `${utteranceId}: "${outcome.text.slice(0, 80)}" → ${taskIds.length} task(s)`,
+      );
+      return jsonRes({
+        ok: true,
+        utterance_id: utteranceId,
+        status: "done",
+        transcript: outcome.text,
+        language: outcome.language ?? null,
+        reply,
+        task_ids: taskIds,
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/telegram/webhook") {
+      // Reject anything that isn't Telegram (shared secret header).
+      if (request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_SECRET) {
+        return new Response("forbidden", { status: 403 });
+      }
+      let update: TelegramUpdate;
+      try {
+        update = (await request.json()) as TelegramUpdate;
+      } catch {
+        return new Response("bad json", { status: 400 });
+      }
+
+      const msg = update.message;
+      if (msg?.text && msg.chat.type === "private") {
+        const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
+        if (msg.from && allowed.includes(String(msg.from.id))) {
+          // Process via waitUntil: Telegram gets its 200 fast, we finish the turn after.
+          ctx.waitUntil(
+            handleMessage(env, msg.chat.id, msg.from.id, msg.text).catch((e) =>
+              console.error("handleMessage", e),
+            ),
+          );
+        }
+      }
+
+      // Voice notes / audio files (ORBIT 4.0 Phase 1): transcribe, then run
+      // the transcript through the same handleMessage pipeline as text.
+      const voiceFile = msg?.voice ?? msg?.audio;
+      if (voiceFile && msg?.from) {
+        const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
+        ctx.waitUntil(
+          processVoiceNote(env, {
+            chatId: msg.chat.id,
+            userId: msg.from.id,
+            messageId: msg.message_id,
+            file: voiceFile,
+            senderAllowed: allowed.includes(String(msg.from.id)),
+            privateChat: msg.chat.type === "private",
+          }).catch((e) => console.error("processVoiceNote", e)),
+        );
+      }
+
+      // Inline button taps: refresh buttons + mission action buttons.
+      const cb = update.callback_query;
+      if (cb) {
+        const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
+        if (allowed.includes(String(cb.from.id)) && cb.data?.startsWith("refresh:")) {
+          ctx.waitUntil(
+            (async () => {
+              await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+              const command = cb.data!.slice("refresh:".length);
+              const chatId = cb.message?.chat.id ?? 0;
+              if (chatId) {
+                const view = await missionControlView(env, command);
+                const markup = {
+                  inline_keyboard: [[{ text: "↻ Refresh", callback_data: `refresh:${command}` }]],
+                };
+                await sendText(env, chatId, view, markup);
+              }
+            })().catch((e) => console.error("callback", e)),
+          );
+        } else if (allowed.includes(String(cb.from.id)) && cb.data?.startsWith("m:")) {
+          // Mission buttons: m:done:<item> | m:post:<item> | m:refresh
+          ctx.waitUntil(
+            (async () => {
+              const chatId = cb.message?.chat.id ?? 0;
+              if (!chatId) {
+                await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+                return;
+              }
+              const [, action, rawId] = cb.data!.split(":");
+              const itemId = Number(rawId);
+              let error = "";
+              if ((action === "done" || action === "post") && Number.isInteger(itemId) && itemId > 0) {
+                const status = action === "done" ? "done" : "postponed";
+                const res = await updatePlanItem(env, {
+                  item_id: itemId,
+                  status,
+                  note: action === "post" ? "postponed via /mission" : undefined,
+                });
+                if (res.startsWith("error")) {
+                  error = res;
+                } else if (action === "post") {
+                  // Re-place remaining work: append-only revision, never silent.
+                  await planDay(env, { date: todayIST(), revise: true, reason: "postponed via /mission" }, "mission");
+                } else {
+                  // Done on the objective also closes the underlying commitment.
+                  const item = await env.DB
+                    .prepare("SELECT record_id FROM plan_items WHERE id = ?")
+                    .bind(itemId)
+                    .first<{ record_id: string | null }>();
+                  if (item?.record_id) await setRecordStatus(env, { record_id: item.record_id, status: "done" });
+                }
+              }
+              if (error) {
+                await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: error, show_alert: true });
+                return;
+              }
+              await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+              const { text, markup } = await missionViewFor(env);
+              await sendText(env, chatId, text, markup);
+            })().catch((e) => console.error("mission callback", e)),
+          );
+        } else {
+          // Always acknowledge, even for ignored taps, or the spinner sticks.
+          ctx.waitUntil(tg(env, "answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {}));
+        }
+      }
+      return new Response("ok");
+    }
+
+    return new Response("not found", { status: 404 });
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    // Four crons (free-plan trigger cap), quota-aware: briefing 02:30 UTC
+    // (08:00 IST) + follow-up digest (deterministic, separate ledger);
+    // discovery 14:30 UTC (20:00 IST) — LLM jobs spaced 12h apart. Proactive
+    // 00:30 UTC (06:00 IST) is deterministic (free). Weekly review Sunday
+    // 14:00 UTC (20:00 IST) costs 1 LLM call/week. All idempotent via cron_runs.
+    const cron = controller.cron;
+    if (cron === "*/15 * * * *") {
+      // Watchtower sweep (5th cron slot, freed when legacy cronwatch was
+      // removed): interval-aware monitor checks + dedup'd Telegram alerts.
+      // Same tick also keeps automation runs moving (Phase 5) — status
+      // polling, completion notifications, 6h no-confirmation timeouts.
+      ctx.waitUntil(
+        Promise.all([handleWatchSweep(env), handleAutoSweep(env)])
+          .then(([w, a]) => console.log(`watchtower: ${w} | automation: ${a}`)),
+      );
+    } else if (cron === "30 14 * * *") {
+      ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));
+    } else if (cron === "30 0 * * *") {
+      ctx.waitUntil(runProactive(env).then((r) => console.log("proactive:", r)));
+    } else if (cron === "0 14 * * 7") {
+      ctx.waitUntil(runWeekly(env).then((r) => console.log("weekly:", r)));
+    } else {
+      // Morning briefing (08:00 IST) + follow-up digest. Separate ledgers, so
+      // each is independently idempotent; both are deterministic/free except
+      // the briefing's single model call.
+      ctx.waitUntil(runBriefing(env).then((r) => console.log("briefing:", r)));
+      ctx.waitUntil(runFollowups(env).then((r) => console.log("followups:", r)));
+    }
+  },
+} satisfies ExportedHandler<Env>;
