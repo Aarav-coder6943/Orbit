@@ -32,6 +32,43 @@ same Worker, same D1, additive migrations only).
 - Every config change is audited (`personality_updated`/`personality_reset`).
 - Docs: `docs/personality.md`. Tests: 40 new (435 bot total).
 
+### Phase 2 - Reminders (alarm-style, exactly-once) - `v5-phase2`, 2026-12-12
+
+- New `reminders` table (migration `0014`, additive): one-time and
+  recurring reminders as delivery objects, distinct from `schedules`
+  (which model the shape of the day). State machine:
+  `pending → delivering → delivered → completed` (+ `cancelled`/`failed`);
+  `pending → completed` is rejected.
+- Exactly-once delivery: atomic SQL claim (`pending → delivering`) makes
+  duplicate/overlapping sweeps safe; `delivered` is set only after Telegram
+  accepts the message; crashed sends are recovered or failed after 3
+  attempts; idempotency key (`chat|title|due`) absorbs webhook redeliveries
+  and repeated voice transcripts.
+- Natural-language creation and management: `/remind`, `/reminders`,
+  `/cancelreminder` commands (deterministic, no model) plus the
+  `create_reminder` / `list_reminders` / `update_reminder` tools for text
+  *and* voice. Ambiguous times (`9 to call mom`) return a clarify question —
+  the parser never guesses; multiple matching reminders are listed and the
+  user picks.
+- Alarm-style Telegram delivery with protocol buttons handled without a
+  model: Done (one-time → completed; recurring acknowledges), Snooze
+  5/15/30, Reschedule (10-minute prompt captures the next message as the
+  new time; `/cancel` aborts), Stop (recurring). Works even when the LLM
+  quota is spent.
+- Honest overdue handling: one-time ≤6h late sends with a lateness note,
+  >6h expires to `failed` (visible, never replayed); recurring ≤3h late
+  sends once then advances, >3h advances silently (no backlog flood).
+- Scheduling rides the existing `*/15` cron slot (watchtower + automation +
+  reminders in one `Promise.all`) — no new trigger, briefings/follow-ups/
+  monitoring untouched. Manual trigger + state dump:
+  `GET /internal/reminders?key=…[&state=1]`.
+- Live-verified on production: create → fire → Done; sequential and
+  parallel sweeps send exactly once; snooze/reschedule/stop callbacks;
+  missed-expiry, delivery-failure (3 attempts → failed), recurring advance;
+  NL create (one-time + recurring), clarify path, redeploy-with-pending
+  restart survival.
+- Docs: `docs/reminders.md`. Tests: 93 new (528 bot total).
+
 ## [4.0.0] - 2026-12-09
 
 All six roadmap phases (`docs/assessment.md` §8) are shipped, live-verified

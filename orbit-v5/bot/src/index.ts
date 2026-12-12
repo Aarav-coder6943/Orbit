@@ -14,6 +14,28 @@ import {
   type PersonalityPatch,
 } from "./personality";
 import {
+  MAX_DELIVERY_ATTEMPTS,
+  RESCHEDULE_PROMPT_TTL_MS,
+  classifyDue,
+  confirmCreated,
+  formatDue,
+  formatRelative,
+  formatRemindersList,
+  idempotencyKey,
+  nextOccurrenceWithTime,
+  parseRecurrence,
+  parseRemButton,
+  parseRemindInput,
+  parseReschedulePrompt,
+  parseWhen,
+  recurrenceTimeOf,
+  reminderButtons,
+  reminderMessage,
+  type ReminderKind,
+  type ReminderRow,
+  type ReminderStatus,
+} from "./reminders";
+import {
   validateScheduleInput,
   isValidDate,
   isValidTime,
@@ -218,6 +240,19 @@ Schedules (recurring vs one-off):
   "tuition cancelled today") = add_exception, not a new schedule.
 - Operating modes ("switch to exam mode until the 20th") = set_mode.
 - After any schedule change, confirm briefly what you saved.
+
+Reminders (alarms — delivery objects, distinct from schedules):
+- "remind me to X in/at Y", "wake me at 6", "tell me about X tomorrow",
+  any request to be alerted later → create_reminder with a short title and
+  the FULL natural-language when (one-time or "every day at 9am" style).
+- If create_reminder answers clarify:, ask the user that question verbatim
+  and wait — never guess a time. If it answers error:, relay it briefly.
+- The result includes an orbit-rem id and the scheduled time — restate them.
+- Viewing/changing: list_reminders first, then update_reminder (cancel |
+  complete | snooze | reschedule). If several reminders match what the user
+  described, list them and ask which one — never guess an id.
+- ORBIT fires reminders itself as alarm messages with buttons; never claim
+  a reminder is set without a create_reminder result confirming it.
 
 Behavior:
 - Greet briefly on /start. Answer questions from the store when asked.
@@ -823,6 +858,54 @@ const TOOLS = [
           emoji: { type: "string", enum: ["off", "sparse", "normal"] },
           sarcasm: { type: "string", enum: ["off", "light", "regular"] },
         },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_reminder",
+      description:
+        "Create a one-time or recurring reminder whenever the user asks to be reminded, woken, alerted, or told about something later " +
+        "(text or voice). Pass the full natural-language time in `when` (e.g. \"in 45 minutes\", \"tomorrow 9am\", \"2026-12-25 17:30\", " +
+        "\"every day at 9am\", \"every weekday at 8:30 am\"). If the reply contains 'clarify:', ask the user the question verbatim and do NOT guess. " +
+        "The result includes the reminder id — surface it in your reply.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "What to remind about, in the user's words (short, no time in it)" },
+          when: { type: "string", description: "Full natural-language due time or recurrence" },
+        },
+        required: ["title", "when"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "list_reminders",
+      description:
+        "List the user's reminders with ids and status. Call this when the user asks what reminders they have, or before " +
+        "update_reminder if they referred to a reminder without an id (e.g. 'cancel my homework reminder' — if several match, ask which one).",
+      parameters: { type: "object", properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_reminder",
+      description:
+        "Manage an existing reminder: cancel, complete, snooze, or reschedule. Requires an orbit-rem-… id (call list_reminders first if unknown). " +
+        "If several reminders could match the user's description, list them and ask which one instead of guessing.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "orbit-rem-…" },
+          action: { type: "string", enum: ["cancel", "complete", "snooze", "reschedule"] },
+          minutes: { type: "number", description: "For snooze: minutes to delay (default 15)" },
+          when: { type: "string", description: "For reschedule: new natural-language time" },
+        },
+        required: ["id", "action"],
       },
     },
   },
@@ -1550,6 +1633,609 @@ async function setPersonality(env: Env, args: Record<string, unknown>, source: s
 }
 
 
+// ---------- Reminders store + delivery (ORBIT 5.0 Phase 2) ----------
+//
+// Exactly-once contract: the sweep classifies candidates with pure logic
+// (reminders.ts), but only the atomic SQL claim (pending -> delivering,
+// WHERE status = 'pending') may send — duplicate scheduler runs therefore
+// cannot double-send. 'delivering' becomes 'delivered' only AFTER Telegram
+// accepts the message; failures return the row to pending (retry on a later
+// tick) or failed at the attempt cap. Recurring rows advance past the sent
+// occurrence back to pending; one-time rows wait in delivered for
+// Done/Snooze/Reschedule. All button actions are protocol tokens handled
+// here without a model in the way.
+
+async function getReminder(db: D1Database, id: string): Promise<ReminderRow | null> {
+  return (await db.prepare("SELECT * FROM reminders WHERE id = ?").bind(id).first<ReminderRow>()) ?? null;
+}
+
+async function listReminderRows(db: D1Database, chatId: number): Promise<ReminderRow[]> {
+  const rows = await db
+    .prepare("SELECT * FROM reminders WHERE chat_id = ? AND status != 'cancelled' ORDER BY due_at DESC LIMIT 40")
+    .bind(chatId)
+    .all<ReminderRow>();
+  const rank: Record<string, number> = { pending: 0, delivering: 0, delivered: 1, failed: 2, completed: 3 };
+  return (rows.results ?? []).sort(
+    (a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || a.due_at.localeCompare(b.due_at),
+  );
+}
+
+/**
+ * Insert with idempotency: same chat + title + due time = same reminder
+ * (a webhook redelivery or a repeated voice transcript must not create a
+ * second row). Returns the existing id when the key already exists.
+ */
+async function createReminder(
+  env: Env,
+  input: {
+    chatId: number;
+    userId: number;
+    source: string;
+    title: string;
+    dueAt: string;
+    kind: ReminderKind;
+    recurrence: string | null;
+  },
+): Promise<{ id: string; duplicate: boolean }> {
+  const id = await nextId(env.DB, "rem");
+  const now = new Date().toISOString();
+  const key = idempotencyKey(input.chatId, input.title, input.dueAt);
+  const res = await env.DB
+    .prepare(
+      `INSERT INTO reminders (id, kind, title, due_at, tz, recurrence, status, chat_id, user_id, source, idempotency_key, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Asia/Kolkata', ?, 'pending', ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(idempotency_key) DO NOTHING`,
+    )
+    .bind(
+      id,
+      input.kind,
+      input.title,
+      input.dueAt,
+      input.recurrence,
+      input.chatId,
+      input.userId,
+      input.source,
+      key,
+      now,
+      now,
+    )
+    .run();
+  if (res.meta.changes === 0) {
+    const existing = await env.DB
+      .prepare("SELECT id FROM reminders WHERE idempotency_key = ?")
+      .bind(key)
+      .first<{ id: string }>();
+    return { id: existing?.id ?? id, duplicate: true };
+  }
+  return { id, duplicate: false };
+}
+
+/**
+ * Guarded status write: the WHERE status IN (...) clause is the real safety
+ * net (concurrent sweeps, stale buttons) — the row only moves if it is in
+ * one of the expected states. Returns whether the row actually changed.
+ */
+async function guardUpdate(
+  db: D1Database,
+  id: string,
+  fromStatuses: ReminderStatus[],
+  assignments: string,
+  binds: unknown[],
+): Promise<boolean> {
+  const placeholders = fromStatuses.map(() => "?").join(",");
+  const res = await db
+    .prepare(`UPDATE reminders SET ${assignments}, updated_at = ? WHERE id = ? AND status IN (${placeholders})`)
+    .bind(...binds, new Date().toISOString(), id, ...fromStatuses)
+    .run();
+  return res.meta.changes > 0;
+}
+
+/** delivering -> delivered, only called after sendText resolved. */
+async function markDelivered(db: D1Database, id: string): Promise<void> {
+  const now = new Date().toISOString();
+  await guardUpdate(db, id, ["delivering"], "status = 'delivered', delivered_at = ?, last_error = null", [now]);
+}
+
+/** delivering -> pending (retry) or failed (attempt cap reached). */
+async function markDeliveryFailure(db: D1Database, id: string, attemptNo: number, error: string): Promise<void> {
+  const now = new Date().toISOString();
+  if (attemptNo >= MAX_DELIVERY_ATTEMPTS) {
+    await guardUpdate(db, id, ["delivering"], "status = 'failed', last_error = ?", [error.slice(0, 300)]);
+  } else {
+    await guardUpdate(db, id, ["delivering"], "status = 'pending', last_error = ?", [error.slice(0, 300)]);
+  }
+}
+
+/** delivering -> pending with the next occurrence (recurring, post-send). */
+async function advanceRecurring(db: D1Database, id: string, nextDueIso: string, firedAtIso: string): Promise<void> {
+  await guardUpdate(
+    db,
+    id,
+    ["delivering"],
+    "status = 'pending', due_at = ?, delivered_at = ?, last_error = null",
+    [nextDueIso, firedAtIso],
+  );
+}
+
+// ---------- Reschedule prompt (button flow) ----------
+
+interface ReschedulePromptRow {
+  id: string;
+  set_at: string;
+}
+
+function rescheduleKey(chatId: number): string {
+  return `reschedule_prompt:${chatId}`;
+}
+
+async function setReschedulePrompt(env: Env, chatId: number, reminderId: string): Promise<void> {
+  const json = JSON.stringify({ id: reminderId, set_at: new Date().toISOString() });
+  await env.DB
+    .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+    .bind(rescheduleKey(chatId), json, json)
+    .run();
+}
+
+/** Returns a live prompt (<= TTL) and clears stale ones as a side effect. */
+async function getReschedulePrompt(env: Env, chatId: number): Promise<ReschedulePromptRow | null> {
+  const row = await env.DB
+    .prepare("SELECT value FROM meta WHERE key = ?")
+    .bind(rescheduleKey(chatId))
+    .first<{ value: string }>();
+  if (!row) return null;
+  const prompt = parseReschedulePrompt(row.value);
+  if (!prompt) {
+    await clearReschedulePrompt(env, chatId);
+    return null;
+  }
+  if (Date.now() - Date.parse(prompt.set_at) > RESCHEDULE_PROMPT_TTL_MS) {
+    await clearReschedulePrompt(env, chatId);
+    return null;
+  }
+  return prompt;
+}
+
+async function clearReschedulePrompt(env: Env, chatId: number): Promise<void> {
+  await env.DB.prepare("DELETE FROM meta WHERE key = ?").bind(rescheduleKey(chatId)).run();
+}
+
+// ---------- Reminder commands (deterministic, no model) ----------
+
+async function handleRemindCommand(env: Env, chatId: number, userId: number, arg: string): Promise<void> {
+  const now = new Date();
+  const nowMs = now.getTime();
+  const parsed = parseRemindInput(arg, now);
+
+  if (!parsed.ok) {
+    await sendText(env, chatId, "clarify" in parsed ? parsed.clarify : parsed.error);
+    return;
+  }
+
+  let dueAt: string;
+  let kind: ReminderKind;
+  let recurrence: string | null = null;
+  if (parsed.kind === "recurring") {
+    kind = "recurring";
+    recurrence = parsed.recurrence;
+    dueAt = new Date(nextOccurrenceWithTime(parsed.recurrence, parsed.time, nowMs)).toISOString();
+  } else {
+    const w = parseWhen(parsed.when, now);
+    if (!w.ok) {
+      // splitWhenTitle already parsed this once — defensive only.
+      await sendText(env, chatId, "clarify" in w ? w.clarify : w.error);
+      return;
+    }
+    kind = "once";
+    dueAt = w.dueAt;
+  }
+
+  const { id, duplicate } = await createReminder(env, {
+    chatId,
+    userId,
+    source: `telegram:${userId}`,
+    title: parsed.title,
+    dueAt,
+    kind,
+    recurrence,
+  });
+
+  if (duplicate) {
+    await sendText(
+      env,
+      chatId,
+      `You already have that reminder:\n\n${confirmCreated(id, parsed.title, dueAt, nowMs, kind, recurrence)}`,
+    );
+    return;
+  }
+  await audit(env, `telegram:${userId}`, "reminder_created", id, undefined, JSON.stringify({ kind, dueAt }));
+  await sendText(env, chatId, confirmCreated(id, parsed.title, dueAt, nowMs, kind, recurrence));
+}
+
+async function handleCancelReminderCommand(env: Env, chatId: number, userId: number, arg: string): Promise<void> {
+  const id = arg.trim();
+  if (!/^orbit-rem-\d+$/.test(id)) {
+    await sendText(env, chatId, "Usage: /cancelreminder orbit-rem-0001 (ids are in /reminders).");
+    return;
+  }
+  const row = await getReminder(env.DB, id);
+  if (!row || row.chat_id !== chatId) {
+    await sendText(env, chatId, `No reminder ${id}.`);
+    return;
+  }
+  if (row.status === "cancelled" || row.status === "completed") {
+    await sendText(env, chatId, `${id} is already ${row.status}.`);
+    return;
+  }
+  const ok = await guardUpdate(env.DB, id, ["pending", "delivering", "delivered", "failed"], "status = 'cancelled'", []);
+  if (!ok) {
+    await sendText(env, chatId, `${id} is ${row.status} — nothing to cancel.`);
+    return;
+  }
+  await audit(env, `telegram:${userId}`, "reminder_cancelled", id);
+  await sendText(env, chatId, `Cancelled: ${row.title} (${id}).`);
+}
+
+// ---------- Reminder model tools (NL create/manage, same validation) ----------
+
+interface ToolCtx {
+  chatId: number;
+  userId: number;
+  source: string;
+}
+
+/** create_reminder: one-time or recurring from natural language. */
+async function createReminderTool(env: Env, args: Record<string, unknown>, ctx: ToolCtx): Promise<string> {
+  const title = String(args.title ?? "").trim().slice(0, 200);
+  const when = String(args.when ?? "").trim();
+  if (!title) return "error: title is required (what to remind about)";
+  if (!when) {
+    return "error: when is required — natural language like \"in 45 minutes\", \"tomorrow 9am\", \"2026-12-25 17:30\", or \"every day at 9am\"";
+  }
+  const now = new Date();
+  const nowMs = now.getTime();
+
+  const rec = parseRecurrence(when, now);
+  if (rec.kind === "clarify") return `clarify: ${rec.question} — ask the user; do not guess the time.`;
+  if (rec.kind === "error") return `error: ${rec.error}`;
+  if (rec.kind === "recurring") {
+    const dueAt = new Date(nextOccurrenceWithTime(rec.value.recurrence, rec.value.time, nowMs)).toISOString();
+    const { id, duplicate } = await createReminder(env, {
+      ...ctx,
+      chatId: ctx.chatId,
+      title,
+      dueAt,
+      kind: "recurring",
+      recurrence: rec.value.recurrence,
+    });
+    if (duplicate) return `already exists: ${id} — tell the user, do not create a duplicate.`;
+    await audit(env, ctx.source, "reminder_created", id, undefined, JSON.stringify({ kind: "recurring", dueAt }));
+    return confirmCreated(id, title, dueAt, nowMs, "recurring", rec.value.recurrence);
+  }
+
+  const w = parseWhen(when, now);
+  if (!w.ok) {
+    return "clarify" in w ? `clarify: ${w.clarify} — ask the user; do not guess the time.` : `error: ${w.error}`;
+  }
+  const { id, duplicate } = await createReminder(env, {
+    ...ctx,
+    chatId: ctx.chatId,
+    title,
+    dueAt: w.dueAt,
+    kind: "once",
+    recurrence: null,
+  });
+  if (duplicate) return `already exists: ${id} — tell the user, do not create a duplicate.`;
+  await audit(env, ctx.source, "reminder_created", id, undefined, JSON.stringify({ kind: "once", dueAt: w.dueAt }));
+  return confirmCreated(id, title, w.dueAt, nowMs, "once");
+}
+
+async function listRemindersTool(env: Env, chatId: number): Promise<string> {
+  return formatRemindersList(await listReminderRows(env.DB, chatId), Date.now());
+}
+
+/** update_reminder: cancel | complete | snooze | reschedule — deterministic. */
+async function updateReminderTool(env: Env, args: Record<string, unknown>, ctx: ToolCtx): Promise<string> {
+  const id = String(args.id ?? "").trim();
+  const action = String(args.action ?? "").trim().toLowerCase();
+  if (!/^orbit-rem-\d+$/.test(id)) return "error: id must be an orbit-rem-… id (call list_reminders first)";
+  const row = await getReminder(env.DB, id);
+  if (!row || row.chat_id !== ctx.chatId) return `error: no reminder ${id} — call list_reminders for valid ids`;
+  const nowMs = Date.now();
+
+  if (action === "cancel") {
+    const ok = await guardUpdate(
+      env.DB,
+      id,
+      ["pending", "delivering", "delivered", "failed"],
+      "status = 'cancelled'",
+      [],
+    );
+    if (!ok) return `${id} is ${row.status} — nothing to cancel.`;
+    await audit(env, ctx.source, "reminder_cancelled", id);
+    return `cancelled: ${row.title} (${id})`;
+  }
+
+  if (action === "complete") {
+    if (row.kind === "recurring") {
+      return "recurring reminder: Done only acknowledges the current occurrence; the series continues. Use action=cancel to stop it.";
+    }
+    const ok = await guardUpdate(env.DB, id, ["delivered"], "status = 'completed', completed_at = ?", [
+      new Date(nowMs).toISOString(),
+    ]);
+    if (!ok) {
+      return `${id} is ${row.status} — only a delivered reminder can be completed (it has not fired yet or was already handled).`;
+    }
+    await audit(env, ctx.source, "reminder_completed", id);
+    return `completed: ${row.title} (${id})`;
+  }
+
+  if (action === "snooze") {
+    const minutes = Math.min(1440, Math.max(1, Number(args.minutes ?? 15) || 15));
+    const dueAt = new Date(nowMs + minutes * 60_000).toISOString();
+    const ok = await guardUpdate(
+      env.DB,
+      id,
+      ["delivered", "pending", "failed"],
+      "status = 'pending', due_at = ?, snooze_count = snooze_count + 1",
+      [dueAt],
+    );
+    if (!ok) return `${id} is ${row.status} — cannot snooze right now.`;
+    await audit(env, ctx.source, "reminder_snoozed", id, undefined, `${minutes}m`);
+    return `snoozed: ${row.title} → ${formatDue(dueAt)} (${id})`;
+  }
+
+  if (action === "reschedule") {
+    const when = String(args.when ?? "").trim();
+    if (!when) return "error: when is required for reschedule (natural language, e.g. \"tomorrow 9am\")";
+    const w = parseWhen(when, new Date());
+    if (!w.ok) {
+      return "clarify" in w ? `clarify: ${w.clarify} — ask the user; do not guess.` : `error: ${w.error}`;
+    }
+    const ok = await guardUpdate(env.DB, id, ["delivered", "pending", "failed"], "status = 'pending', due_at = ?", [
+      w.dueAt,
+    ]);
+    if (!ok) return `${id} is ${row.status} — cannot reschedule right now.`;
+    await audit(env, ctx.source, "reminder_rescheduled", id, undefined, w.dueAt);
+    return `rescheduled: ${row.title} → ${formatDue(w.dueAt)} (${id})`;
+  }
+
+  return `error: action must be one of cancel | complete | snooze | reschedule (got "${action}")`;
+}
+
+// ---------- The sweep (cron */15, piggybacks on the existing slot) ----------
+
+/**
+ * Fire every due reminder exactly once. Returns a one-line summary for the
+ * cron log. Duplicate/overlapping sweeps are safe: claims are atomic and
+ * classifyDue skips live in-flight claims.
+ */
+async function handleReminderSweep(env: Env): Promise<string> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let sent = 0;
+  let advanced = 0;
+  let expired = 0;
+  let failed = 0;
+  try {
+    const rows = await env.DB
+      .prepare(
+        `SELECT id, kind, title, due_at, recurrence, status, chat_id, delivery_attempts, updated_at
+         FROM reminders
+         WHERE (status = 'pending' AND due_at <= ?) OR status = 'delivering'`,
+      )
+      .bind(nowIso)
+      .all<{
+        id: string;
+        kind: ReminderKind;
+        title: string;
+        due_at: string;
+        recurrence: string | null;
+        status: ReminderStatus;
+        chat_id: number;
+        delivery_attempts: number;
+        updated_at: string;
+      }>();
+
+    for (const row of rows.results ?? []) {
+      const action = classifyDue(
+        {
+          id: row.id,
+          kind: row.kind,
+          status: row.status,
+          due_at: row.due_at,
+          delivery_attempts: row.delivery_attempts,
+          updated_at: row.updated_at,
+        },
+        nowMs,
+      );
+
+      if (action.action === "skip") continue;
+
+      if (action.action === "expire_missed") {
+        const ok = await guardUpdate(env.DB, row.id, ["pending"], "status = 'failed', last_error = ?", [
+          "missed: not sent, expired after the 6h grace window",
+        ]);
+        if (ok) expired++;
+        continue;
+      }
+
+      if (action.action === "advance_silent") {
+        if (!row.recurrence) {
+          const ok = await guardUpdate(env.DB, row.id, ["pending"], "status = 'failed', last_error = ?", [
+            "recurring row lost its recurrence — expired",
+          ]);
+          if (ok) failed++;
+          continue;
+        }
+        const next = nextOccurrenceWithTime(row.recurrence, recurrenceTimeOf(row.due_at), nowMs);
+        const ok = await guardUpdate(env.DB, row.id, ["pending"], "due_at = ?", [new Date(next).toISOString()]);
+        if (ok) advanced++;
+        continue;
+      }
+
+      // claim | recover_interrupted -> atomic state move, then deliver.
+      const recovering = action.action === "recover_interrupted";
+      if (recovering && row.delivery_attempts + 1 > MAX_DELIVERY_ATTEMPTS) {
+        const ok = await guardUpdate(env.DB, row.id, ["delivering"], "status = 'failed', last_error = ?", [
+          "interrupted mid-delivery too many times",
+        ]);
+        if (ok) failed++;
+        continue;
+      }
+      const claim = await env.DB
+        .prepare(
+          recovering
+            ? `UPDATE reminders SET status = 'delivering', delivery_attempts = delivery_attempts + 1, updated_at = ?
+               WHERE id = ? AND status = 'delivering' AND updated_at = ?`
+            : `UPDATE reminders SET status = 'delivering', delivery_attempts = delivery_attempts + 1, updated_at = ?
+               WHERE id = ? AND status = 'pending'`,
+        )
+        .bind(...(recovering ? [nowIso, row.id, row.updated_at] : [nowIso, row.id]))
+        .run();
+      if (claim.meta.changes === 0) continue; // lost the race — another sweep owns it
+
+      const attemptNo = row.delivery_attempts + 1;
+      const outcome = await deliverReminder(env, row, nowMs, attemptNo);
+      if (outcome === "delivered") sent++;
+      else if (outcome === "failed") failed++;
+      // "retry" lands back in pending with last_error set — counted next tick.
+    }
+  } catch (e) {
+    return `error: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  return `${sent} sent, ${advanced} advanced, ${expired} expired, ${failed} failed`;
+}
+
+/**
+ * Send one reminder alarm and commit state only after Telegram accepts it.
+ * Recurring rows advance to the next occurrence; one-time rows wait in
+ * delivered for Done/Snooze/Reschedule.
+ */
+async function deliverReminder(
+  env: Env,
+  row: { id: string; kind: ReminderKind; title: string; due_at: string; recurrence: string | null; chat_id: number },
+  nowMs: number,
+  attemptNo: number,
+): Promise<"delivered" | "retry" | "failed"> {
+  try {
+    await sendText(
+      env,
+      row.chat_id,
+      reminderMessage(
+        { id: row.id, title: row.title, due_at: row.due_at, kind: row.kind, recurrence: row.recurrence },
+        nowMs,
+      ),
+      reminderButtons(row.id, row.kind),
+    );
+    // Telegram confirmed — now (and only now) the state moves forward.
+    if (row.kind === "recurring" && row.recurrence) {
+      const next = nextOccurrenceWithTime(row.recurrence, recurrenceTimeOf(row.due_at), nowMs);
+      await advanceRecurring(env.DB, row.id, new Date(next).toISOString(), new Date(nowMs).toISOString());
+    } else {
+      await markDelivered(env.DB, row.id);
+    }
+    return "delivered";
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`reminder ${row.id} delivery failed (attempt ${attemptNo}):`, msg);
+    await markDeliveryFailure(env.DB, row.id, attemptNo, msg);
+    return attemptNo >= MAX_DELIVERY_ATTEMPTS ? "failed" : "retry";
+  }
+}
+
+// ---------- Reminder callbacks (buttons: protocol tokens, no model) ----------
+
+async function handleReminderCallback(
+  env: Env,
+  cb: { id: string; data?: string; message?: { chat?: { id?: number } } },
+): Promise<void> {
+  const parsed = parseRemButton(cb.data ?? "");
+  if (!parsed) {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+    return;
+  }
+  const { id, action } = parsed;
+  const row = await getReminder(env.DB, id);
+  if (!row) {
+    await tg(env, "answerCallbackQuery", {
+      callback_query_id: cb.id,
+      text: "That reminder no longer exists.",
+      show_alert: true,
+    });
+    return;
+  }
+  const nowMs = Date.now();
+  const ack = (text = "", alert = false) =>
+    tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text, ...(alert ? { show_alert: true } : {}) });
+
+  if (action === "done") {
+    if (row.kind === "recurring") {
+      await ack("Acknowledged — the next occurrence is still scheduled.");
+      return;
+    }
+    const ok = await guardUpdate(env.DB, id, ["delivered"], "status = 'completed', completed_at = ?", [
+      new Date(nowMs).toISOString(),
+    ]);
+    if (ok) {
+      await audit(env, `telegram:${row.user_id}`, "reminder_completed", id);
+      await ack("Done.");
+    } else if (row.status === "pending") {
+      await ack(`Not due yet — scheduled for ${formatDue(row.due_at)}.`);
+    } else {
+      await ack(`Already ${row.status}.`);
+    }
+    return;
+  }
+
+  if (action === "stop") {
+    if (row.kind !== "recurring") {
+      await ack("Not a recurring reminder — use Done or Reschedule.");
+      return;
+    }
+    const ok = await guardUpdate(env.DB, id, ["pending", "delivering", "delivered"], "status = 'cancelled'", []);
+    if (ok) {
+      await audit(env, `telegram:${row.user_id}`, "reminder_stopped", id);
+      await ack("Stopped — no more occurrences.");
+    } else {
+      await ack(`Already ${row.status}.`);
+    }
+    return;
+  }
+
+  if (action === "s5" || action === "s15" || action === "s30") {
+    const minutes = action === "s5" ? 5 : action === "s15" ? 15 : 30;
+    const dueAt = new Date(nowMs + minutes * 60_000).toISOString();
+    const ok = await guardUpdate(
+      env.DB,
+      id,
+      ["delivered", "pending", "failed"],
+      "status = 'pending', due_at = ?, snooze_count = snooze_count + 1",
+      [dueAt],
+    );
+    if (ok) {
+      await audit(env, `telegram:${row.user_id}`, "reminder_snoozed", id, undefined, `${minutes}m`);
+      await ack(`Snoozed until ${formatDue(dueAt)}.`);
+    } else {
+      await ack(`Cannot snooze — reminder is ${row.status}.`, true);
+    }
+    return;
+  }
+
+  // action === "re" — capture the next message as the new due time.
+  const chatId = cb.message?.chat?.id;
+  if (!chatId) {
+    await ack("Open this reminder in the chat to reschedule.", true);
+    return;
+  }
+  await setReschedulePrompt(env, chatId, id);
+  await ack();
+  await sendText(
+    env,
+    chatId,
+    `Rescheduling: ${row.title} (${id})\n\nSend the new time — e.g. "in 2 hours", "tomorrow 9am", "2026-12-25 17:30".\nSend /cancel to abort.`,
+  );
+}
+
 // ---------- Main message handler ----------
 
 async function handleMessage(env: Env, chatId: number, userId: number, text: string): Promise<void> {
@@ -1560,6 +2246,46 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     .run();
 
   const trimmed = text.trim();
+
+  // ORBIT 5.0 Phase 2: a live reschedule prompt (button flow) captures the
+  // next non-command message as the new due time. Commands dismiss it; a
+  // failed time parse keeps it so the user can retry; /cancel aborts; the
+  // prompt self-expires after 10 minutes (TTL check in getReschedulePrompt).
+  const remPrompt = await getReschedulePrompt(env, chatId);
+  if (remPrompt) {
+    if (trimmed === "/cancel") {
+      await clearReschedulePrompt(env, chatId);
+      await sendText(env, chatId, "Reschedule cancelled — the reminder keeps its current time.");
+      return;
+    }
+    if (!trimmed.startsWith("/")) {
+      const r = parseWhen(trimmed, new Date());
+      if (r.ok) {
+        const row = await getReminder(env.DB, remPrompt.id);
+        const ok = row
+          ? await guardUpdate(env.DB, remPrompt.id, ["delivered", "pending", "failed"], "status = 'pending', due_at = ?", [
+              r.dueAt,
+            ])
+          : false;
+        await clearReschedulePrompt(env, chatId);
+        if (!ok || !row) {
+          await sendText(env, chatId, "That reminder isn't reschedulable anymore (already completed or cancelled).");
+          return;
+        }
+        await audit(env, `telegram:${userId}`, "reminder_rescheduled", row.id, undefined, r.dueAt);
+        await sendText(
+          env,
+          chatId,
+          `Rescheduled: ${row.title}\n${formatDue(r.dueAt)} (${formatRelative(r.dueAt, Date.now())})\n${row.id}`,
+        );
+        return;
+      }
+      await sendText(env, chatId, "clarify" in r ? `${r.clarify} (send /cancel to abort)` : `${r.error} (send /cancel to abort)`);
+      return;
+    }
+    // Any other command dismisses the prompt and runs normally.
+    await clearReschedulePrompt(env, chatId);
+  }
 
   if (trimmed === "/start") {
     await sendText(
@@ -1587,6 +2313,23 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
 
   if (trimmed === "/personality" || trimmed.startsWith("/personality ")) {
     await handlePersonalityCommand(env, chatId, userId, trimmed.slice("/personality".length));
+    return;
+  }
+
+  // ---------- Reminders (ORBIT 5.0 Phase 2) — deterministic ----------
+
+  if (trimmed === "/reminders") {
+    await sendText(env, chatId, formatRemindersList(await listReminderRows(env.DB, chatId), Date.now()));
+    return;
+  }
+
+  if (trimmed === "/remind" || trimmed.startsWith("/remind ")) {
+    await handleRemindCommand(env, chatId, userId, trimmed.slice("/remind".length));
+    return;
+  }
+
+  if (trimmed === "/cancelreminder" || trimmed.startsWith("/cancelreminder ")) {
+    await handleCancelReminderCommand(env, chatId, userId, trimmed.slice("/cancelreminder".length));
     return;
   }
 
@@ -2236,6 +2979,12 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
               output = await taskLine(env, String(args.task_id ?? ""));
             } else if (call.function.name === "set_personality") {
               output = await setPersonality(env, args, source);
+            } else if (call.function.name === "create_reminder") {
+              output = await createReminderTool(env, args, { chatId, userId, source });
+            } else if (call.function.name === "list_reminders") {
+              output = await listRemindersTool(env, chatId);
+            } else if (call.function.name === "update_reminder") {
+              output = await updateReminderTool(env, args, { chatId, userId, source });
             } else {
               output = `unknown tool ${call.function.name}`;
             }
@@ -4393,6 +5142,24 @@ export default {
       return json(res, res.ok ? 200 : 400);
     }
 
+    // Manual reminder sweep + state dump for testing (key-protected):
+    //   GET /internal/reminders?key=<BRIEFING_KEY>[&state=1]
+    // Runs one sweep immediately (same code path as the */15 cron) and, with
+    // &state=1, returns the reminder rows as JSON for verification.
+    if (request.method === "GET" && url.pathname === "/internal/reminders") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) return new Response("forbidden", { status: 403 });
+      const summary = await handleReminderSweep(env);
+      if (url.searchParams.get("state") === "1") {
+        const rows = await env.DB
+          .prepare("SELECT id, kind, title, due_at, recurrence, status, delivery_attempts, snooze_count, last_error, delivered_at, created_at, updated_at FROM reminders ORDER BY created_at DESC LIMIT 50")
+          .all();
+        return new Response(JSON.stringify({ summary, rows: rows.results ?? [] }, null, 2), {
+          headers: { "content-type": "application/json; charset=utf-8" },
+        });
+      }
+      return new Response(summary, { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+
     // Health snapshot for external guards / debugging (key-protected):
     //   GET /internal/status?key=<BRIEFING_KEY>
     if (request.method === "GET" && url.pathname === "/internal/status") {
@@ -4967,6 +5734,10 @@ export default {
               await sendText(env, chatId, text, markup);
             })().catch((e) => console.error("mission callback", e)),
           );
+        } else if (allowed.includes(String(cb.from.id)) && cb.data?.startsWith("rem:")) {
+          // Reminder buttons (Phase 2): protocol tokens, no model — Done /
+          // Snooze / Reschedule / Stop work even when the quota is spent.
+          ctx.waitUntil(handleReminderCallback(env, cb).catch((e) => console.error("reminder callback", e)));
         } else {
           // Always acknowledge, even for ignored taps, or the spinner sticks.
           ctx.waitUntil(tg(env, "answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {}));
@@ -4990,9 +5761,11 @@ export default {
       // removed): interval-aware monitor checks + dedup'd Telegram alerts.
       // Same tick also keeps automation runs moving (Phase 5) — status
       // polling, completion notifications, 6h no-confirmation timeouts.
+      // Phase 2: the reminder sweep rides this same slot (no new trigger —
+      // free-plan cron cap is 5): atomic claims make overlapping runs safe.
       ctx.waitUntil(
-        Promise.all([handleWatchSweep(env), handleAutoSweep(env)])
-          .then(([w, a]) => console.log(`watchtower: ${w} | automation: ${a}`)),
+        Promise.all([handleWatchSweep(env), handleAutoSweep(env), handleReminderSweep(env)])
+          .then(([w, a, r]) => console.log(`watchtower: ${w} | automation: ${a} | reminders: ${r}`)),
       );
     } else if (cron === "30 14 * * *") {
       ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));

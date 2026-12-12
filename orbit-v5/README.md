@@ -11,7 +11,8 @@ manually maintain a second brain.
 
 ORBIT 5.0 in progress — personality, reminders, voice overhaul.
 See `docs/assessment.md` for the architecture audit and roadmap,
-`docs/personality.md` for Phase 1 details,
+`docs/personality.md` for 5.0 Phase 1 details,
+`docs/reminders.md` for 5.0 Phase 2 details,
 `docs/voice.md` for Phase 1 details, `docs/device.md` for Phase 2 details,
 `docs/agent.md` for Phase 3 details, `docs/watchtower.md` for Phase 4 details,
 `docs/automation.md` for Phase 5 details,
@@ -37,12 +38,12 @@ See `docs/assessment.md` for the architecture audit and roadmap,
 | 4.0-5 | Automation ecosystem: n8n webhooks, GitHub Actions dispatch | ✅ 2026-12-08 |
 | 4.0-6 | Voice-first desktop: push-to-talk, TTS, spoken verified results (wake word deferred) | ✅ 2026-12-09 |
 | 5.0-1 | Personality system: configurable tone, context-calibrated humour, anti-repetition | ✅ 2026-12-09 |
-| 5.0-2 | One-time reminders: natural language, alarm-style delivery, D1-persistent | ⬜ planned |
+| 5.0-2 | One-time + recurring reminders: natural language, alarm-style delivery, exactly-once, D1-persistent | ✅ 2026-12-12 |
 | 5.0-3 | Voice overhaul: diagnosis-led, confidence tiers, shared intent, TTS polish | ⬜ planned |
 | 5.0-4 | Integration: personality × reminders × voice across every surface | ⬜ planned |
 | 5.0-5 | Test matrix, security regression, docs, ORBIT 5.0 report | ⬜ planned |
 
-Run tests: `cd bot && npm test` (435 unit tests) and `cd desktop && npm test` (107 agent tests).
+Run tests: `cd bot && npm test` (528 unit tests) and `cd desktop && npm test` (107 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 Deploy: `cd bot && npx wrangler deploy` (from `orbit-v5/bot` — same Worker, same D1).
@@ -107,12 +108,16 @@ Orbit/
 | `/discover` | On-demand discovery briefing (once/day, then replays stored one) |
 | `/interests` | Tracked research interests |
 | `/personality` | Tone config: humour, verbosity, formality, emoji, sarcasm (set: `/personality humour=low`) |
+| `/remind` | Create a reminder: `/remind in 45 minutes submit homework`, `/remind every day at 9am water plants` |
+| `/reminders` | List reminders grouped by state, with ids and buttons on firing (Done / Snooze / Reschedule / Stop) |
+| `/cancelreminder` | Cancel by id: `/cancelreminder orbit-rem-0001` |
 | `/export` | Export of all records |
 
 - Natural language does the rest: capture facts ("capture this: …"), set
   priorities ("physics assignment is critical, due tomorrow, ~2 hours"),
   remember preferences ("remember that I study best in the morning"),
-  log decisions ("I'm going with X because Y"), read feeds/repos.
+  log decisions ("I'm going with X because Y"), read feeds/repos,
+  set alarms ("remind me to stretch in 10 minutes", "wake me at 6").
 - Smart capture tags each save with a category and `explicit` vs `inferred`
   basis; inferred items can never carry a due date or effort estimate.
 - Follow-up replies: the daily digest accepts "done" / "not relevant" for any

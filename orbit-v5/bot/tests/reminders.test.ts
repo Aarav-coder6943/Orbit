@@ -17,6 +17,7 @@ import {
   nextOccurrenceWithTime,
   parseRecurrence,
   parseRemButton,
+  parseRemindInput,
   parseReschedulePrompt,
   parseWhen,
   recurrenceTimeOf,
@@ -26,7 +27,7 @@ import {
   type ReminderRow,
 } from "../src/reminders";
 
-// A fixed reference moment: Tuesday 9 Dec 2026, 10:00 IST.
+// A fixed reference moment: Wednesday 9 Dec 2026, 10:00 IST.
 const NOW = new Date("2026-12-09T04:30:00.000Z"); // 10:00 IST
 const NOW_MS = NOW.getTime();
 
@@ -324,16 +325,16 @@ describe("nextOccurrenceWithTime", () => {
   });
 
   it("weekdays: skips the weekend", () => {
-    // now Sat 13 Dec 10:00 IST → weekdays 09:00 → Mon 15 Dec 09:00
-    const sat = new Date("2026-12-13T04:30:00.000Z").getTime();
+    // now Sat 12 Dec 10:00 IST → weekdays 09:00 → Mon 14 Dec 09:00
+    const sat = new Date("2026-12-12T04:30:00.000Z").getTime();
     const at = nextOccurrenceWithTime("weekdays", "09:00", sat);
-    expect(new Date(at).toISOString()).toBe("2026-12-15T03:30:00.000Z");
+    expect(new Date(at).toISOString()).toBe("2026-12-14T03:30:00.000Z");
   });
 
   it("weekly:<d> fires only on its weekday", () => {
-    // now Tue 9 Dec → weekly:1 (Monday) → Mon 15 Dec 18:00 IST
+    // now Wed 9 Dec → weekly:1 (Monday) → Mon 14 Dec 18:00 IST
     const at = nextOccurrenceWithTime("weekly:1", "18:00", NOW_MS);
-    expect(new Date(at).toISOString()).toBe("2026-12-15T12:30:00.000Z");
+    expect(new Date(at).toISOString()).toBe("2026-12-14T12:30:00.000Z");
   });
 
   it("is strictly after the given moment", () => {
@@ -528,7 +529,7 @@ describe("reminderMessage", () => {
 
   it("describes recurring reminders", () => {
     const msg = reminderMessage({ ...base, kind: "recurring", recurrence: "daily", due_at: isoPlus(30) }, NOW_MS);
-    expect(msg).toContain("Repeats: daily at 11:00 AM");
+    expect(msg).toContain("Repeats: daily at 10:30 AM");
   });
 });
 
@@ -582,7 +583,7 @@ describe("confirmCreated", () => {
 
   it("includes the recurrence for recurring reminders", () => {
     const out = confirmCreated("orbit-rem-6", "water plants", isoPlus(30), NOW_MS, "recurring", "daily");
-    expect(out).toContain("Repeats: daily at 11:00 AM");
+    expect(out).toContain("Repeats: daily at 10:30 AM");
   });
 });
 
@@ -601,6 +602,69 @@ describe("idempotencyKey", () => {
 
   it("different chat = different key", () => {
     expect(idempotencyKey(1, "x", isoPlus(30))).not.toBe(idempotencyKey(2, "x", isoPlus(30)));
+  });
+});
+
+// ---------- parseRemindInput (unified /remind) ----------
+
+describe("parseRemindInput", () => {
+  it("one-time: splits when + title", () => {
+    const r = parseRemindInput("in 45 minutes submit homework", NOW);
+    expect(r).toEqual({ ok: true, kind: "once", when: "in 45 minutes", title: "submit homework" });
+  });
+
+  it("recurring: keeps the whole spec, title gets the rest", () => {
+    const r = parseRemindInput("every day at 9am water plants", NOW);
+    expect(r).toEqual({ ok: true, kind: "recurring", recurrence: "daily", time: "09:00", title: "water plants" });
+  });
+
+  it("recurring weekday with meridiem in the middle of the title split", () => {
+    const r = parseRemindInput("every weekday at 8:30 am pack bag", NOW);
+    expect(r).toEqual({ ok: true, kind: "recurring", recurrence: "weekdays", time: "08:30", title: "pack bag" });
+  });
+
+  it("weekly: 'every monday 18:00 gym' → weekly:1, title 'gym'", () => {
+    const r = parseRemindInput("every monday 18:00 gym", NOW);
+    expect(r).toEqual({ ok: true, kind: "recurring", recurrence: "weekly:1", time: "18:00", title: "gym" });
+  });
+
+  it("recurring with no title is an error, not a silent no-op", () => {
+    const r = parseRemindInput("every day at 9am", NOW);
+    expect(r).toEqual({ ok: false, error: expect.stringContaining("add what to remind") });
+  });
+
+  it("recurring with no time asks for the time", () => {
+    const r = parseRemindInput("every day water plants", NOW);
+    expect(r).toEqual({ ok: false, clarify: expect.stringContaining("What time") });
+  });
+
+  it("'daily water plants' (forgot the time) surfaces the recurrence question", () => {
+    const r = parseRemindInput("daily water plants", NOW);
+    expect(r).toEqual({ ok: false, clarify: expect.stringContaining("What time") });
+  });
+
+  it("one-time ambiguity still clarifies", () => {
+    const r = parseRemindInput("tomorrow 9 call mom", NOW);
+    expect(r).toEqual({ ok: false, clarify: expect.stringContaining("AM or PM?") });
+  });
+
+  it("garbage falls through to the format hint", () => {
+    const r = parseRemindInput("banana", NOW);
+    expect(r).toEqual({ ok: false, error: expect.stringContaining("in 45 minutes") });
+  });
+
+  it("empty input is usage", () => {
+    expect(parseRemindInput("", NOW)).toEqual({ ok: false, error: expect.stringContaining("usage:") });
+  });
+
+  it("strips 'remind me to' prefixes", () => {
+    const r = parseRemindInput("remind me to in 2 hours stretch", NOW);
+    expect(r).toEqual({ ok: true, kind: "once", when: "in 2 hours", title: "stretch" });
+  });
+
+  it("plain one-time date form keeps its title", () => {
+    const r = parseRemindInput("2026-12-25 17:30 submit report", NOW);
+    expect(r).toEqual({ ok: true, kind: "once", when: "2026-12-25 17:30", title: "submit report" });
   });
 });
 

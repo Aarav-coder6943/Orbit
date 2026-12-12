@@ -358,6 +358,57 @@ export function splitWhenTitle(text: string, now: Date):
   return { ok: false, error: whole.error };
 }
 
+// ---------- Unified /remind input (recurring first, then one-time) ----------
+
+export type RemindInput =
+  | { ok: true; kind: "once"; when: string; title: string }
+  | { ok: true; kind: "recurring"; recurrence: Recurrence; time: string; title: string }
+  | { ok: false; clarify: string }
+  | { ok: false; error: string };
+
+/**
+ * Parse "/remind <when> <title>" where <when> may be a recurring spec
+ * ("every day at 9am water plants") or a one-time expression ("in 45
+ * minutes submit homework"). Recurrence prefixes are tried longest-first
+ * so the title keeps every word after the spec; if no prefix is a clean
+ * recurrence, the one-time splitter takes over. Title-less input (the
+ * whole string is the time) is an error — the caller shows usage.
+ */
+export function parseRemindInput(text: string, now: Date): RemindInput {
+  const raw = text.trim().replace(/^(?:remind me to|remind me|remind|reminder to|reminder)\s+/i, "").trim();
+  if (!raw) return { ok: false, error: "usage: /remind <when> <what>  — e.g. /remind in 45 minutes submit homework" };
+
+  const tokens = raw.split(/\s+/);
+  let seenClarify: string | null = null;
+  for (let n = tokens.length - 1; n >= 1; n--) {
+    const prefix = tokens.slice(0, n).join(" ");
+    const r = parseRecurrence(prefix, now);
+    if (r.kind === "recurring") {
+      const title = tokens.slice(n).join(" ").replace(/^(?:to|for|about)\s+/i, "").trim();
+      if (title) return { ok: true, kind: "recurring", recurrence: r.value.recurrence, time: r.value.time, title };
+      // Prefix parsed but nothing left — keep looking shorter, then whole-string.
+    } else if (r.kind === "clarify" && !seenClarify) {
+      seenClarify = r.question;
+    }
+  }
+
+  // Whole string as a clean recurrence = time set, title missing.
+  const wholeRec = parseRecurrence(raw, now);
+  if (wholeRec.kind === "recurring") {
+    return { ok: false, error: "add what to remind you about — e.g. /remind every day at 9am water plants" };
+  }
+  if (wholeRec.kind === "clarify") return { ok: false, clarify: wholeRec.question };
+
+  // Not (cleanly) recurring — one-time path shares the same title splitter.
+  const once = splitWhenTitle(raw, now);
+  if (once.ok) return { ok: true, kind: "once", when: once.when, title: once.title };
+  if ("clarify" in once) return { ok: false, clarify: once.clarify };
+  // Inputs that were recurrence-shaped but broken ("daily water plants")
+  // read better with the recurrence question than a generic time hint.
+  if (seenClarify) return { ok: false, clarify: seenClarify };
+  return { ok: false, error: once.error };
+}
+
 // ---------- Recurrence ----------
 
 export interface RecurrenceParse {
