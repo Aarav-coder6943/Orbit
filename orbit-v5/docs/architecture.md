@@ -44,6 +44,12 @@ Local: scripts/backup.ps1 (daily 21:00) → git + OneDrive mirror + D1 JSON dump
   `nvidia/nemotron-3.5-super-vl:free` fallback (both verified for tool-calling;
   reasoning models that return empty content are rejected and retried).
   Free tier: 50 requests/day — briefings are spaced to avoid collisions.
+- **Voice** (ORBIT 5.0): Telegram voice notes and desktop dictation both go
+  through Workers AI whisper (`vad_filter` on, no previous-text
+  conditioning), get a confidence tier from the provider's quality
+  metadata, and enter the same tool loop as text via a transcript marker —
+  `low`-confidence transcripts are deterministically blocked from write
+  tools until the user confirms. Design + benchmark: `docs/voice-diagnosis.md`.
 
 ## Data separation
 

@@ -12,10 +12,18 @@ import {
   arrayBufferToBase64,
   base64ToArrayBuffer,
   withRetry,
+  classifyConfidence,
+  displayLanguage,
+  parseVoiceMarker,
+  voiceToolGate,
+  READ_ONLY_VOICE_TOOLS,
   MAX_VOICE_BYTES,
   MAX_VOICE_DURATION_SEC,
   WHISPER_MODEL,
+  LANG_MIN_PROBABILITY,
+  LANG_MIN_CHARS,
   type AiRunner,
+  type TranscriptResult,
   type VoiceFileRef,
 } from "../src/voice";
 
@@ -248,5 +256,191 @@ describe("withRetry", () => {
       }, 3, 0),
     ).rejects.toThrow("fail 3");
     expect(calls).toBe(3);
+  });
+});
+
+// ---------- ORBIT 5.0 Phase 3: confidence tiers, markers, write gate ----------
+
+const seg = (over: Partial<import("../src/voice").TranscriptSegment> = {}) => ({
+  avg_logprob: -0.3,
+  compression_ratio: 1.5,
+  no_speech_prob: 0.05,
+  ...over,
+});
+
+describe("classifyConfidence", () => {
+  it("rates clean speech high", () => {
+    const r: TranscriptResult = { text: "remind me to drink water", segments: [seg(), seg({ start: 2, end: 4 })] };
+    expect(classifyConfidence(r)).toBe("high");
+  });
+
+  it("rates noisy, repetitive speech low (compression penalty)", () => {
+    const r: TranscriptResult = {
+      text: "the the the ...",
+      segments: [seg({ avg_logprob: -0.8, compression_ratio: 2.9 })],
+    };
+    expect(classifyConfidence(r)).toBe("low");
+  });
+
+  it("penalises audio that is mostly silence", () => {
+    const base: TranscriptResult = { text: "ok", segments: [seg({ avg_logprob: -0.85 })] };
+    expect(classifyConfidence(base)).toBe("medium"); // -0.85 alone sits just above the line
+    const mostlySilence: TranscriptResult = {
+      ...base,
+      durationSec: 10,
+      durationAfterVadSec: 2, // VAD kept 20% of the audio, below the 0.35 share
+    };
+    expect(classifyConfidence(mostlySilence)).toBe("low"); // penalty tips it over
+  });
+
+  it("uses clear boundaries between tiers", () => {
+    expect(classifyConfidence({ text: "a", segments: [seg({ avg_logprob: -0.55 })] })).toBe("high");
+    expect(classifyConfidence({ text: "a", segments: [seg({ avg_logprob: -0.85 })] })).toBe("medium");
+    expect(classifyConfidence({ text: "a", segments: [seg({ avg_logprob: -0.95 })] })).toBe("low");
+  });
+
+  it("weights long segments more than short ones", () => {
+    const r: TranscriptResult = {
+      text: "mostly one bad stretch",
+      // the long bad segment dominates the weighted mean, so this is low;
+      // equal weighting would have said medium — pins the weighting behaviour.
+      segments: [seg({ avg_logprob: -1.0, start: 0, end: 8 }), seg({ avg_logprob: -0.2, start: 8, end: 9 })],
+    };
+    expect(classifyConfidence(r)).toBe("low");
+  });
+
+  it("returns undefined when there is no metadata to judge (never blocks)", () => {
+    expect(classifyConfidence({ text: "hello" })).toBeUndefined();
+    expect(classifyConfidence({ text: "hello", segments: [{}] })).toBeUndefined();
+    expect(classifyConfidence({ text: "hello", segments: [] })).toBeUndefined();
+  });
+});
+
+describe("displayLanguage", () => {
+  it("keeps the label when the provider reports no probability (v4 behaviour)", () => {
+    expect(displayLanguage({ text: "hello", language: "en" })).toBe("en");
+  });
+
+  it("keeps a probable label on a real utterance", () => {
+    expect(
+      displayLanguage({ text: "please remind me to call mom", language: "hi", languageProbability: 0.92 }),
+    ).toBe("hi");
+  });
+
+  it("drops a low-probability guess even on long text", () => {
+    expect(
+      displayLanguage({
+        text: "this is definitely a long English sentence about nothing in particular",
+        language: "tr",
+        languageProbability: 0.4,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("drops the label on short utterances (the flapping guard)", () => {
+    expect(displayLanguage({ text: "ok", language: "en", languageProbability: 0.99 })).toBeUndefined();
+    expect(LANG_MIN_PROBABILITY).toBe(0.65);
+    expect(LANG_MIN_CHARS).toBe(12);
+  });
+
+  it("returns undefined when no language was detected", () => {
+    expect(displayLanguage({ text: "hello" })).toBeUndefined();
+  });
+});
+
+describe("wrapTranscript / parseVoiceMarker round-trip", () => {
+  it("recovers language and confidence from a wrapped transcript", () => {
+    const wrapped = wrapTranscript("submit homework", "hi", "low");
+    expect(parseVoiceMarker(wrapped)).toEqual({ language: "hi", confidence: "low" });
+    expect(wrapped.endsWith("\nsubmit homework")).toBe(true);
+  });
+
+  it("parses a v4-format marker (no confidence segment) as no confidence", () => {
+    const v4 = "[voice message (en) \u2014 automatic transcript, may contain errors]\nhello there";
+    expect(parseVoiceMarker(v4)).toEqual({ language: "en", confidence: undefined });
+  });
+
+  it("parses a marker without a language", () => {
+    expect(parseVoiceMarker(wrapTranscript("hi"))).toEqual({ language: undefined, confidence: undefined });
+  });
+
+  it("returns null for typed messages (text is never gated)", () => {
+    expect(parseVoiceMarker("capture this: milk is expired")).toBeNull();
+    expect(parseVoiceMarker("")).toBeNull();
+  });
+});
+
+describe("voiceToolGate", () => {
+  it("allows everything except low confidence", () => {
+    expect(voiceToolGate(undefined, "save_record").allowed).toBe(true);
+    expect(voiceToolGate("high", "save_record").allowed).toBe(true);
+    expect(voiceToolGate("medium", "update_reminder").allowed).toBe(true);
+  });
+
+  it("blocks writes on low confidence and tells the model to confirm, not retry", () => {
+    const g = voiceToolGate("low", "save_record");
+    expect(g.allowed).toBe(false);
+    expect(g.blockedOutput).toContain("save_record");
+    expect(g.blockedOutput).toContain("Do NOT retry");
+    expect(g.blockedOutput).toContain("confirm");
+  });
+
+  it("still allows every read-only tool on low confidence", () => {
+    for (const tool of READ_ONLY_VOICE_TOOLS) {
+      expect(voiceToolGate("low", tool).allowed).toBe(true);
+    }
+    expect(READ_ONLY_VOICE_TOOLS.size).toBe(11);
+  });
+
+  it("blocks mutating tools even when they are not writes (log_interest)", () => {
+    expect(voiceToolGate("low", "log_interest").allowed).toBe(false);
+    expect(READ_ONLY_VOICE_TOOLS.has("log_interest")).toBe(false);
+  });
+});
+
+describe("createWorkersAiWhisper (Phase 3 params + metadata)", () => {
+  const fakeAi = (impl: (model: string, input: Record<string, unknown>) => unknown): AiRunner => ({
+    run: async (model, input) => impl(model, input),
+  });
+
+  it("enables VAD and disables previous-text conditioning", async () => {
+    let seenInput: Record<string, unknown> = {};
+    const t = createWorkersAiWhisper(
+      fakeAi((_m, i) => {
+        seenInput = i;
+        return { text: "hello" };
+      }),
+    );
+    await t.transcribe(new ArrayBuffer(1));
+    expect(seenInput.vad_filter).toBe(true);
+    expect(seenInput.condition_on_previous_text).toBe(false);
+    expect(seenInput.language).toBeUndefined(); // still auto-detect
+  });
+
+  it("captures quality metadata for the confidence tier", async () => {
+    const t = createWorkersAiWhisper(
+      fakeAi(() => ({
+        text: "hello world",
+        word_count: 2,
+        transcription_info: { language: "en", language_probability: 0.87, duration: 4.2, duration_after_vad: 3.9 },
+        segments: [{ avg_logprob: -0.31, compression_ratio: 1.4, no_speech_prob: 0.02, start: 0, end: 3.9 }],
+      })),
+    );
+    const out = await t.transcribe(new ArrayBuffer(1));
+    expect(out.languageProbability).toBe(0.87);
+    expect(out.durationSec).toBe(4.2);
+    expect(out.durationAfterVadSec).toBe(3.9);
+    expect(out.wordCount).toBe(2);
+    expect(out.segments).toHaveLength(1);
+    expect(out.segments![0].avg_logprob).toBe(-0.31);
+    expect(classifyConfidence(out)).toBe("high");
+  });
+
+  it("leaves metadata undefined when the provider omits it", async () => {
+    const t = createWorkersAiWhisper(fakeAi(() => ({ text: "plain" })));
+    const out = await t.transcribe(new ArrayBuffer(1));
+    expect(out.languageProbability).toBeUndefined();
+    expect(out.segments).toBeUndefined();
+    expect(classifyConfidence(out)).toBeUndefined();
   });
 });

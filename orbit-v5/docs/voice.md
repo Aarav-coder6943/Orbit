@@ -1,5 +1,9 @@
 # ORBIT 4.0 — Phase 1: Telegram Voice Notes
 
+> **ORBIT 5.0:** Phase 3 overhauled this pipeline — confidence tiers, the
+> low-confidence write gate, language-label gating and TTS sanitization.
+> See `docs/voice-diagnosis.md` for the evaluation, benchmark and design.
+
 **Status:** implemented 2026-12-07 · **Tests:** 30 (voice) + 130 (existing) = 160 passing
 **Spec:** say it, capture it — voice notes become ordinary ORBIT messages.
 

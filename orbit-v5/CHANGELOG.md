@@ -69,6 +69,36 @@ same Worker, same D1, additive migrations only).
   restart survival.
 - Docs: `docs/reminders.md`. Tests: 93 new (528 bot total).
 
+### Phase 3 - Voice recognition overhaul - `v5-phase3`, 2026-12-12
+
+- Diagnosis-first: provider evaluation and design decisions written up in
+  `docs/voice-diagnosis.md` (Workers AI whisper kept; no new keys, no new
+  paid dependencies).
+- Preprocessing: `vad_filter: true` + `condition_on_previous_text: false`
+  on the whisper adapter. Live before/after benchmark (diagnosis §8):
+  silence stopped producing the phantom `"Thank you."` transcript and now
+  fails closed; correct transcripts unchanged; latency same class.
+- Confidence tiers: whisper segment metadata (`avg_logprob`,
+  `compression_ratio`, speech share) → `high`/`medium`/`low`
+  (`classifyConfidence`). Tier stored on `voice_notes`/`device_voice`
+  (migration `0015`, additive) and carried in the transcript marker.
+- Deterministic write gate inside the shared tool loop: `low`-confidence
+  voice transcripts may run read-only tools only; every write is blocked
+  with instructions for the model to ask for confirmation (typed replies
+  are ungated). Text messages are never gated. Blocked calls are audited
+  (`voice_write_blocked`). Live E2E: forged low-confidence marker created
+  no reminder until the user confirmed.
+- Language label gating: marker shows the detected language only when
+  `language_probability ≥ 0.65` and the text is ≥ 12 characters — no more
+  flapping labels on one-word utterances.
+- Correction loop: SYSTEM_PROMPT rules make the user's correction
+  authoritative for the conversation; destructive voice actions confirm
+  first at any confidence.
+- TTS polish (desktop): `toSpeakable()` at the `speak()` choke point —
+  markdown, fenced code, URLs (→ "link") and emoji are never spoken;
+  display text unchanged.
+- Tests: 22 new bot + 9 new desktop (**550 bot + 116 desktop** green).
+
 ## [4.0.0] - 2026-12-09
 
 All six roadmap phases (`docs/assessment.md` §8) are shipped, live-verified

@@ -10,6 +10,7 @@ import path from "node:path";
 import {
   parseListenerLine,
   truncateForSpeech,
+  toSpeakable,
   newUtteranceId,
   classifyVoiceResponse,
   uploadWithRetry,
@@ -107,6 +108,44 @@ describe("truncateForSpeech", () => {
     const spoken = truncateForSpeech(text, 80);
     expect(spoken.endsWith("…")).toBe(true);
     expect(spoken.includes("  ")).toBe(false);
+  });
+});
+
+// ---------- toSpeakable (ORBIT 5.0 Phase 3: never read markdown/URLs/code/emoji) ----------
+
+describe("toSpeakable", () => {
+  it("replaces URLs with the word link, keeping sentence punctuation", () => {
+    expect(toSpeakable("See https://example.com/x for details")).toBe("See link for details");
+    expect(toSpeakable("go to www.example.com.")).toBe("go to link.");
+  });
+
+  it("drops fenced code blocks entirely", () => {
+    const text = "run this:\n```js\nconst x = 1;\nconsole.log(x);\n```\nthen continue";
+    expect(toSpeakable(text)).toBe("run this: then continue");
+  });
+
+  it("keeps inline code content but loses the backticks", () => {
+    expect(toSpeakable("send `/remind in 5 minutes` now")).toBe("send /remind in 5 minutes now");
+  });
+
+  it("strips markdown emphasis, headings, bullets and table pipes", () => {
+    expect(toSpeakable("**bold** and *italic* and ~~gone~~")).toBe("bold and italic and gone");
+    expect(toSpeakable("## Title\n- first\n- second")).toBe("Title first second");
+    expect(toSpeakable("a | b")).toBe("a b");
+  });
+
+  it("removes emoji and variation selectors", () => {
+    expect(toSpeakable("Done 🚀✅")).toBe("Done");
+    expect(toSpeakable("ok \u{1F1EE}\u{1F1F3}")).toBe("ok");
+  });
+
+  it("collapses whitespace and trims", () => {
+    expect(toSpeakable("  a\n\n  b   c  ")).toBe("a b c");
+  });
+
+  it("leaves ordinary speech untouched", () => {
+    expect(toSpeakable("Done — task completed.")).toBe("Done — task completed.");
+    expect(toSpeakable("Saved as orbit-rem-0001")).toBe("Saved as orbit-rem-0001");
   });
 });
 
@@ -575,6 +614,22 @@ describe("VoiceSubsystem", () => {
     h.tts[0].done();
     expect(h.tts).toHaveLength(2);
     expect(h.tts[1].text).toBe("two");
+  });
+
+  it("sanitizes every spoken line (no markdown, URLs or emoji reach TTS)", () => {
+    h.sub.speak("See **https://example.com** for the plan 🚀");
+    expect(h.spoken).toEqual(["See link for the plan"]);
+
+    h.tts[0].done(); // finish the first line so the FIFO pumps the next
+    h.sub.speak("```js\nsecret();\n```\nAll done.");
+    expect(h.spoken[1]).toBe("All done.");
+  });
+
+  it("stays quiet when nothing survives sanitizing", () => {
+    h.sub.speak("🚀✅🎉");
+    h.sub.speak("   ");
+    expect(h.spoken).toEqual([]);
+    expect(h.tts).toHaveLength(0);
   });
 
   it("skips an unspeakable queue entry instead of wedging", () => {

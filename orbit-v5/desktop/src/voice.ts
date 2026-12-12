@@ -111,6 +111,44 @@ export function truncateForSpeech(text: string, max = 250): string {
   return `${cut}…`;
 }
 
+/**
+ * Make text speakable — never read markdown, URLs, code or emoji aloud
+ * (ORBIT 5.0 Phase 3). Display text is untouched; this runs only on the way
+ * to TTS, at the single choke point `VoiceSubsystem.speak()`.
+ *
+ * - fenced code blocks are dropped (dumps are never worth speaking);
+ * - inline code keeps its content but loses the backticks (`/remind` should
+ *   be spoken as the command, not as "backtick slash remind backtick");
+ * - URLs become the word "link";
+ * - markdown syntax characters are stripped, emoji removed;
+ * - whitespace collapses (truncateForSpeech measures the result after).
+ */
+export function toSpeakable(text: string): string {
+  return (
+    text
+      // fenced code blocks (```lang … ```) — drop entirely
+      .replace(/```[\s\S]*?```/g, " ")
+      // URLs → "link" (keep trailing sentence punctuation)
+      .replace(/\b(?:https?:\/\/|www\.)\S+/g, (m) => (/[[\].,;:!?)\]}]$/.test(m) ? `link${m.slice(-1)}` : "link"))
+      // inline code: drop the backticks, keep the content
+      .replace(/`([^`\n]*)`/g, "$1")
+      // headings, list bullets, blockquote markers (line starts)
+      .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+      .replace(/^\s*[-*+]\s+/gm, "")
+      .replace(/^\s*>\s+/gm, "")
+      // emphasis/strong/strikethrough markers and stray asterisks
+      .replace(/\*\*|__|~~|`/g, "")
+      .replace(/\*/g, " ")
+      // table pipes read as pauses, not bars
+      .replace(/\|/g, " ")
+      // emoji + flags (regional indicators) + variation selectors + ZWJ glue
+      .replace(/\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}]/gu, "")
+      .replace(/[\uFE0F\u200D]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
+}
+
 /** Client idempotency key accepted by POST /device/voice (8-64 of [A-Za-z0-9_-]). */
 export function newUtteranceId(): string {
   return `utt-${crypto.randomUUID().replace(/-/g, "")}`;
@@ -408,10 +446,14 @@ export class VoiceSubsystem {
     }
   }
 
-  /** Speak a queued TTS line (FIFO; each line runs to completion). */
+  /** Speak a queued TTS line (FIFO; each line runs to completion).
+   *  The single choke point for speech shaping: every spoken line —
+   *  replies, task results, errors — is sanitized (toSpeakable: no
+   *  markdown/URLs/code/emoji) and bounded (truncateForSpeech) here. */
   speak(text: string): void {
-    if (!text.trim()) return;
-    this.ttsQueue.push(text);
+    const shaped = truncateForSpeech(toSpeakable(text));
+    if (!shaped) return; // nothing audible survives sanitizing — stay quiet
+    this.ttsQueue.push(shaped);
     this.pumpTts();
   }
 

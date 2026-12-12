@@ -43,7 +43,7 @@ See `docs/assessment.md` for the architecture audit and roadmap,
 | 5.0-4 | Integration: personality × reminders × voice across every surface | ⬜ planned |
 | 5.0-5 | Test matrix, security regression, docs, ORBIT 5.0 report | ⬜ planned |
 
-Run tests: `cd bot && npm test` (528 unit tests) and `cd desktop && npm test` (107 agent tests).
+Run tests: `cd bot && npm test` (550 unit tests) and `cd desktop && npm test` (116 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 Deploy: `cd bot && npx wrangler deploy` (from `orbit-v5/bot` — same Worker, same D1).

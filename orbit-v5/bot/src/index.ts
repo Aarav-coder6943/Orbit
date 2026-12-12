@@ -99,7 +99,12 @@ import {
   createWorkersAiWhisper,
   base64ToArrayBuffer,
   withRetry,
+  classifyConfidence,
+  displayLanguage,
+  parseVoiceMarker,
+  voiceToolGate,
   MAX_VOICE_BYTES,
+  type ConfidenceTier,
   type VoiceFileRef,
 } from "./voice";
 import {
@@ -363,6 +368,19 @@ Voice messages (transcripts):
   exact date/time you understood back to the user and get a short
   confirmation BEFORE saving it (due_date, schedule, exception). Never turn
   a heard date into a commitment on the first pass.
+- HARD RULE: any voice request to cancel, stop, archive, delete, or complete
+  something must be confirmed first — restate exactly what will change, then
+  act only on the user's reply.
+- HARD RULE (corrections): if the user says you misheard ("no, I said X"),
+  their correction is authoritative for this conversation. Redo the action
+  with their exact words, never the original transcript. Corrections are
+  ordinary conversation history — nothing about them is learned or stored
+  beyond this chat.
+- The marker may include "(confidence: low)": the system has already blocked
+  every write tool for that message. Do not retry blocked tools or work
+  around the block — say what you understood, ask the user to confirm the
+  exact wording (a typed reply works) or re-record, and act once they
+  confirm. Read-only questions still work normally.
 - Otherwise handle voice transcripts exactly like typed messages (capture,
   search, schedules, reply to follow-ups). If a transcript is garbled or
   ambiguous, ask the user to repeat or type it.
@@ -2861,6 +2879,10 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   await pushMessage(env.DB, chatId, "user", trimmed);
   const history = await loadHistory(env.DB, chatId);
 
+  // ORBIT 5.0 Phase 3: read back the voice marker from THIS message (null
+  // for typed text → text is never gated). Enforced per tool call below.
+  const voiceMarker = parseVoiceMarker(trimmed);
+
   // Personality (Phase 1): one query also yields estop for tone calibration.
   const persona = await loadPersonaContext(env);
   const toneCtx = classifyContext({ text: trimmed, estop: persona.estop });
@@ -2889,7 +2911,16 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
           let output = "";
           try {
             const args = JSON.parse(call.function.arguments || "{}");
-            if (call.function.name === "save_record") {
+            // ORBIT 5.0 Phase 3 — deterministic write gate: a low-confidence
+            // voice transcript may read but never write. The blocked output
+            // tells the model to ask for confirmation instead of retrying;
+            // the confirmation arrives as an ungated message and only then
+            // does the action run. Text has no marker → always allowed.
+            const gate = voiceToolGate(voiceMarker?.confidence, call.function.name);
+            if (!gate.allowed) {
+              output = gate.blockedOutput ?? "blocked: low-confidence voice input";
+              await audit(env, source, "voice_write_blocked", undefined, undefined, call.function.name);
+            } else if (call.function.name === "save_record") {
               const id = await saveRecord(env, args.kind as RecordKind, args.body, source, args.project, args.due_date, args.category as string | undefined, args.basis as string | undefined);
               output = `saved as ${id}`;
             } else if (call.function.name === "search_records") {
@@ -3068,6 +3099,7 @@ async function updateVoiceNote(
     status?: "processing" | "done" | "failed";
     transcript?: string | null;
     language?: string | null;
+    confidence?: string | null;
     error?: string | null;
     processed?: boolean;
   },
@@ -3077,6 +3109,7 @@ async function updateVoiceNote(
   if (patch.status) { sets.push("status = ?"); binds.push(patch.status); }
   if (patch.transcript !== undefined) { sets.push("transcript = ?"); binds.push(patch.transcript); }
   if (patch.language !== undefined) { sets.push("language = ?"); binds.push(patch.language); }
+  if (patch.confidence !== undefined) { sets.push("confidence = ?"); binds.push(patch.confidence); }
   if (patch.error !== undefined) { sets.push("error = ?"); binds.push(patch.error); }
   if (patch.processed) sets.push("processed_at = ?");
   if (!sets.length) return;
@@ -3155,12 +3188,15 @@ async function processVoiceNote(
     //    audio is discarded the moment this returns).
     const raw = await withRetry(() => createWorkersAiWhisper(env.AI).transcribe(bytes), 2);
     const outcome = transcriptionOutcome(raw);
+    const confidence = classifyConfidence(raw); // undefined = no metadata → gate treats as medium
+    const markerLanguage = displayLanguage(raw); // probability-gated label for the marker
 
     if (!outcome.proceed) {
       // Empty/noise transcript: fail closed — no LLM call, nothing captured.
       await updateVoiceNote(env.DB, file.file_unique_id, {
         status: "failed",
         error: outcome.detail,
+        confidence: confidence ?? null,
         processed: true,
       });
       await sendText(env, chatId, outcome.reply);
@@ -3171,12 +3207,15 @@ async function processVoiceNote(
       status: "done",
       transcript: outcome.text,
       language: outcome.language ?? null,
+      confidence: confidence ?? null,
       processed: true,
     });
 
     // 5. Same pipeline as typed messages: tools, smart capture, clarifications,
     //    and the prompt's voice rule (heard dates are confirmed, never trusted).
-    await handleMessage(env, chatId, userId, wrapTranscript(outcome.text, outcome.language));
+    //    The marker carries the confidence tier — the tool loop reads it back
+    //    and deterministically blocks writes on `low` (Phase 3).
+    await handleMessage(env, chatId, userId, wrapTranscript(outcome.text, markerLanguage, confidence));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await updateVoiceNote(env.DB, file.file_unique_id, {
@@ -5098,10 +5137,28 @@ export default {
         const bytes = base64ToArrayBuffer(audioBase64);
         const t0 = Date.now();
         const result = await createWorkersAiWhisper(env.AI).transcribe(bytes, { mime });
+        const segs = result.segments ?? [];
         return json({
           ok: true,
           text: result.text,
           language: result.language ?? null,
+          // Phase 3: quality metadata for the benchmark + audits
+          // (docs/voice-diagnosis.md §8). confidence null = no segments.
+          confidence: classifyConfidence(result) ?? null,
+          language_probability: result.languageProbability ?? null,
+          marker_language: displayLanguage(result) ?? null,
+          duration_sec: result.durationSec ?? null,
+          duration_after_vad_sec: result.durationAfterVadSec ?? null,
+          word_count: result.wordCount ?? null,
+          segments: segs.length
+            ? {
+                count: segs.length,
+                avg_logprob_mean:
+                  segs.reduce((n, s) => n + (s.avg_logprob ?? 0), 0) / segs.length,
+                compression_ratio_max: segs.reduce((m, s) => Math.max(m, s.compression_ratio ?? 0), 0),
+                no_speech_prob_max: segs.reduce((m, s) => Math.max(m, s.no_speech_prob ?? 0), 0),
+              }
+            : null,
           bytes: bytes.byteLength,
           ms: Date.now() - t0,
         });
@@ -5491,18 +5548,20 @@ export default {
         status: "done" | "failed";
         transcript: string | null;
         language: string | null;
+        confidence: string | null;
         reply: string | null;
         error: string | null;
         taskIds: string[];
       }) =>
         env.DB
           .prepare(
-            "UPDATE device_voice SET status = ?, transcript = ?, language = ?, reply = ?, error = ?, task_ids = ?, processed_at = ? WHERE utterance_id = ?",
+            "UPDATE device_voice SET status = ?, transcript = ?, language = ?, confidence = ?, reply = ?, error = ?, task_ids = ?, processed_at = ? WHERE utterance_id = ?",
           )
           .bind(
             fields.status,
             fields.transcript,
             fields.language,
+            fields.confidence,
             fields.reply,
             fields.error,
             JSON.stringify(fields.taskIds),
@@ -5514,12 +5573,22 @@ export default {
       // Transcribe (Workers AI whisper — separate free pool from OpenRouter;
       // the bytes are discarded the moment this returns).
       type TranscribeResult =
-        | { ok: true; outcome: ReturnType<typeof transcriptionOutcome> }
+        | {
+            ok: true;
+            outcome: ReturnType<typeof transcriptionOutcome>;
+            confidence?: ConfidenceTier;
+            markerLanguage?: string;
+          }
         | { ok: false; error: string };
       const transcribed: TranscribeResult = await (async () => {
         try {
           const raw = await withRetry(() => createWorkersAiWhisper(env.AI).transcribe(bytes), 2);
-          return { ok: true as const, outcome: transcriptionOutcome(raw) };
+          return {
+            ok: true as const,
+            outcome: transcriptionOutcome(raw),
+            confidence: classifyConfidence(raw),
+            markerLanguage: displayLanguage(raw),
+          };
         } catch (e) {
           return { ok: false as const, error: e instanceof Error ? e.message : String(e) };
         }
@@ -5532,6 +5601,7 @@ export default {
           status: "failed",
           transcript: null,
           language: null,
+          confidence: null,
           reply,
           error: err.slice(0, 300),
           taskIds: [],
@@ -5547,6 +5617,7 @@ export default {
           status: "failed",
           transcript: null,
           language: null,
+          confidence: transcribed.confidence ?? null,
           reply: outcome.reply,
           error: outcome.detail,
           taskIds: [],
@@ -5563,7 +5634,12 @@ export default {
       const routeStartIso = new Date().toISOString();
       const route = await withReplyCapture(async (): Promise<string | null> => {
         try {
-          await handleMessage(env, homeChat, userId, wrapTranscript(outcome.text, outcome.language));
+          await handleMessage(
+            env,
+            homeChat,
+            userId,
+            wrapTranscript(outcome.text, transcribed.markerLanguage, transcribed.confidence),
+          );
           return null;
         } catch (e) {
           return e instanceof Error ? e.message : String(e);
@@ -5587,6 +5663,7 @@ export default {
           status: "failed",
           transcript: outcome.text,
           language: outcome.language ?? null,
+          confidence: transcribed.confidence ?? null,
           reply: spoken,
           error: routeError.slice(0, 300),
           taskIds,
@@ -5608,6 +5685,7 @@ export default {
         status: "done",
         transcript: outcome.text,
         language: outcome.language ?? null,
+        confidence: transcribed.confidence ?? null,
         reply,
         error: null,
         taskIds,
