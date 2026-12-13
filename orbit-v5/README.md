@@ -9,8 +9,8 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 5.0 in progress — personality, reminders, voice overhaul.
-See `docs/assessment.md` for the architecture audit and roadmap,
+ORBIT 5.0 released — personality, reminders, voice overhaul, cross-surface
+integration. See `docs/assessment.md` for the architecture audit and roadmap,
 `docs/personality.md` for 5.0 Phase 1 details,
 `docs/reminders.md` for 5.0 Phase 2 details,
 `docs/voice.md` for Phase 1 details, `docs/device.md` for Phase 2 details,
@@ -39,9 +39,9 @@ See `docs/assessment.md` for the architecture audit and roadmap,
 | 4.0-6 | Voice-first desktop: push-to-talk, TTS, spoken verified results (wake word deferred) | ✅ 2026-12-09 |
 | 5.0-1 | Personality system: configurable tone, context-calibrated humour, anti-repetition | ✅ 2026-12-09 |
 | 5.0-2 | One-time + recurring reminders: natural language, alarm-style delivery, exactly-once, D1-persistent | ✅ 2026-12-12 |
-| 5.0-3 | Voice overhaul: diagnosis-led, confidence tiers, shared intent, TTS polish | ⬜ planned |
-| 5.0-4 | Integration: personality × reminders × voice across every surface | ⬜ planned |
-| 5.0-5 | Test matrix, security regression, docs, ORBIT 5.0 report | ⬜ planned |
+| 5.0-3 | Voice overhaul: diagnosis-led, confidence tiers, shared intent, TTS polish | ✅ 2026-12-13 |
+| 5.0-4 | Integration: personality × reminders × voice across every surface | ✅ 2026-12-13 |
+| 5.0-5 | Test matrix, security regression, docs, ORBIT 5.0 report | ✅ 2026-12-13 |
 
 Run tests: `cd bot && npm test` (555 unit tests) and `cd desktop && npm test` (116 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).

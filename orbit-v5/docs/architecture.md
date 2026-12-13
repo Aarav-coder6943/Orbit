@@ -50,6 +50,20 @@ Local: scripts/backup.ps1 (daily 21:00) → git + OneDrive mirror + D1 JSON dump
   metadata, and enter the same tool loop as text via a transcript marker —
   `low`-confidence transcripts are deterministically blocked from write
   tools until the user confirms. Design + benchmark: `docs/voice-diagnosis.md`.
+- **Personality** (ORBIT 5.0): `bot/src/personality.ts` — tone config in D1
+  `meta` (editable via `/personality` or the `set_personality` tool, no
+  code changes), context-calibrated humour (off in emergencies), daily
+  register rotation for anti-repetition; the persona block is injected into
+  every LLM surface and is tone-only — facts and results are never shaped
+  by it. `docs/personality.md`.
+- **Reminders** (ORBIT 5.0): `bot/src/reminders.ts` — one-time and
+  recurring reminders as delivery objects (`pending → delivering →
+  delivered → completed`, + `cancelled`/`failed`), atomic claim +
+  idempotency key for exactly-once, alarm messages with Done/Snooze/
+  Reschedule buttons, 6 h overdue grace. The sweep rides the existing
+  `*/15` cron slot. Due-today rows also render in the briefing,
+  `/schedule`, `/status` and `/today`; the proactive check escalates
+  delivery failures. `docs/reminders.md`.
 
 ## Data separation
 
@@ -79,3 +93,9 @@ Local: scripts/backup.ps1 (daily 21:00) → git + OneDrive mirror + D1 JSON dump
    $0 models — no hosting problem. ~700 lines of bot code replaced the gateway.
    The Hermes laptop gateway was stopped and its startup hook removed before the
    webhook was registered (Telegram allows only one delivery mode per bot).
+3. **ORBIT 5.0** (fork `orbit-v5/`, 2026-12-09 → 2026-12-13): no
+   architectural change — three subsystems added inside the same Worker
+   (personality config, reminder delivery, voice confidence/gate) plus
+   cross-surface integration. Same Worker, same D1, additive migrations
+   only (`0014`, `0015`); `orbit-v4/` stays frozen as the rollback
+   baseline. Report: `docs/v5-report.md`.

@@ -7,7 +7,7 @@ ORBIT 1.0-3.0 predate this file: their history lives in git and in the
 frozen `orbit-v1/`-`orbit-v3/` snapshots (see the repository root README).
 Each phase shipped with its own doc, tests, tag and rollback plan.
 
-## [5.0.0] - unreleased
+## [5.0.0] - 2026-12-13
 
 ORBIT 5.0 develops in `orbit-v5/` (forked from the frozen `orbit-v4/`,
 same Worker, same D1, additive migrations only).
@@ -119,6 +119,24 @@ same Worker, same D1, additive migrations only).
   `/internal/briefing?dry=1` return the composed message without claiming the
   day or sending.
 - Tests: 5 new (**555 bot + 116 desktop** green).
+
+### Phase 5 - Test matrix, security, docs - `v5.0`, 2026-12-13
+
+- Full test matrix mapped to coverage: personality (40), reminders
+  (duplicate-execution / restart / missed / delivery-failure / concurrency),
+  voice (Hindi-Punjabi script handling, noise, low-volume/silence, long,
+  corrupt, provider-failure, timeout), integration (cross-surface).
+  Externally blocked items (live Hindi/Punjabi voice notes, Hindi TTS voice,
+  n8n E2E, fine-grained GITHUB_TOKEN, OpenMausBot adapter) are reported as
+  pending, never as passing.
+- Security re-check: `createTask` is the only task-creation path (two
+  channel-agnostic call sites — no voice-conditional branch exists); voice
+  only adds layers (low-confidence read-only tool gate + destructive-confirm
+  rule) on top of the hard SENSITIVE approval flow. gitleaks clean.
+- Docs: `docs/v5-report.md` (implementation report), architecture evolution
+  entry + personality/reminders component bullets, README status table
+  complete, `docs/reminders.md` day-surface section.
+- Tests: **555 bot + 116 desktop** green; typecheck clean both packages.
 
 ## [4.0.0] - 2026-12-09
 
