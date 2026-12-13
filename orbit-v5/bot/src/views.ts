@@ -93,12 +93,15 @@ export interface StatusInput {
   decisionsDue: number;
   stalledProjects: { id: string; body: string; stalled_days: number }[];
   memoryCount: number;
+  /** formatUpcomingReminders(...) output for today — omitted when empty. */
+  reminders?: string;
 }
 
 export function composeStatus(i: StatusInput): string {
   const lines: string[] = [];
   lines.push(`ORBIT status — ${i.day}`);
   lines.push("", i.dayBlock);
+  if (i.reminders) lines.push("", i.reminders);
   if (i.focus.length) {
     lines.push("", "Top focus:");
     lines.push(focusLines(i.focus, 3, 1));
@@ -121,11 +124,14 @@ export interface TodayInput {
   dayBlock: string;
   dueToday: { id: string; body: string; due_date: string }[];
   focus: FocusItem[];
+  /** formatUpcomingReminders(...) output for today — omitted when empty. */
+  reminders?: string;
 }
 
 export function composeToday(i: TodayInput): string {
   const lines: string[] = [];
   lines.push(`Today — ${i.day}`, "", i.dayBlock);
+  if (i.reminders) lines.push("", i.reminders);
   if (i.dueToday.length) {
     lines.push("", "Due today:");
     for (const d of i.dueToday) lines.push(`- ${d.body} (${d.id})`);

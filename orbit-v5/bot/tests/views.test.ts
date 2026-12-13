@@ -123,6 +123,27 @@ describe("composeStatus / composeToday", () => {
     expect(out).toContain("Due today: (none)");
     expect(out).toContain("Mode: exams");
   });
+
+  it("embeds the reminders block when given, omits it otherwise (Phase 4)", () => {
+    const rem = "Reminders:\n- 6:20 PM IST (in 2h) — stretch (orbit-rem-0909)";
+    const withRem = composeStatus({ ...base, reminders: rem });
+    expect(withRem).toContain("Reminders:");
+    expect(withRem).toContain("orbit-rem-0909");
+
+    const withoutRem = composeStatus(base);
+    expect(withoutRem).not.toContain("Reminders:");
+
+    const todayWithRem = composeToday({
+      day: TODAY,
+      dayBlock: "Schedule: (nothing scheduled)",
+      dueToday: [],
+      focus: [],
+      reminders: rem,
+    });
+    expect(todayWithRem).toContain("orbit-rem-0909");
+    // section sits directly after the day block, before due-today
+    expect(todayWithRem.indexOf("Reminders:")).toBeLessThan(todayWithRem.indexOf("Due today:"));
+  });
 });
 
 describe("composeWeek", () => {

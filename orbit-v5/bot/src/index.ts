@@ -21,6 +21,7 @@ import {
   formatDue,
   formatRelative,
   formatRemindersList,
+  formatUpcomingReminders,
   idempotencyKey,
   nextOccurrenceWithTime,
   parseRecurrence,
@@ -1679,6 +1680,24 @@ async function listReminderRows(db: D1Database, chatId: number): Promise<Reminde
 }
 
 /**
+ * Pending reminders due on `day` (IST) for one chat — feeds the day-shaped
+ * views (briefing, /schedule, /status, /today) via formatUpcomingReminders.
+ * `due_at` is UTC ISO; the IST day window is computed here so callers just
+ * pass the same `todayIST()` string they already use.
+ */
+async function upcomingReminderRows(db: D1Database, chatId: number, day: string): Promise<ReminderRow[]> {
+  const startMs = Date.parse(`${day}T00:00:00+05:30`);
+  const endMs = startMs + 24 * 3_600_000;
+  const rows = await db
+    .prepare(
+      "SELECT * FROM reminders WHERE chat_id = ? AND status IN ('pending','delivering') AND due_at >= ? AND due_at < ? ORDER BY due_at ASC LIMIT 10",
+    )
+    .bind(chatId, new Date(startMs).toISOString(), new Date(endMs).toISOString())
+    .all<ReminderRow>();
+  return rows.results ?? [];
+}
+
+/**
  * Insert with idempotency: same chat + title + due time = same reminder
  * (a webhook redelivery or a repeated voice transcript must not create a
  * second row). Returns the existing id when the key already exists.
@@ -2387,7 +2406,7 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   // ---------- Mission Control commands (Phases 2-5) — all deterministic ----------
 
   if (trimmed === "/focus" || trimmed === "/status" || trimmed === "/today" || trimmed === "/week" || trimmed === "/projects") {
-    const view = await missionControlView(env, trimmed.slice(1));
+    const view = await missionControlView(env, trimmed.slice(1), chatId);
     const markup =
       trimmed === "/status" || trimmed === "/today"
         ? { inline_keyboard: [[{ text: "↻ Refresh", callback_data: `refresh:${trimmed.slice(1)}` }]] }
@@ -3917,6 +3936,13 @@ async function scheduleOverview(env: Env): Promise<string> {
   const lines: string[] = [];
   lines.push(composeDay(schedules, exceptions, modes, day));
 
+  // Phase 4: due-today reminders ride along with the day view (home chat).
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (home) {
+    const remBlock = formatUpcomingReminders(await upcomingReminderRows(env.DB, Number(home.value), day), Date.now());
+    if (remBlock) lines.push("", remBlock);
+  }
+
   const routines = schedules.filter((s) => s.kind !== "event");
   if (routines.length) {
     lines.push("", "Recurring:");
@@ -4030,10 +4056,22 @@ async function dayContext(env: Env, day: string) {
   return { schedules, exceptions, modes, dayBlock: composeDay(schedules, exceptions, modes, day) };
 }
 
-async function missionControlView(env: Env, command: string): Promise<string> {
+async function missionControlView(env: Env, command: string, chatId?: number): Promise<string> {
   const day = todayIST();
   const data = await loadFocusData(env, day);
   const ctx = await dayContext(env, day);
+
+  // Phase 4: due-today reminders on the day-shaped views. chatId comes from
+  // the command/callback; internal debug calls fall back to the home chat.
+  const remFor = async (): Promise<string> => {
+    let cid = chatId;
+    if (!cid) {
+      const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+      cid = home ? Number(home.value) : 0;
+    }
+    if (!cid) return "";
+    return formatUpcomingReminders(await upcomingReminderRows(env.DB, cid, day), Date.now());
+  };
 
   if (command === "focus") {
     return `Focus — ${day}\n\n${focusLines(data.focus, 5, 3)}`;
@@ -4047,10 +4085,11 @@ async function missionControlView(env: Env, command: string): Promise<string> {
       decisionsDue: data.decisionsDue,
       stalledProjects: data.stalledProjects,
       memoryCount: data.memoryCount,
+      reminders: await remFor(),
     });
   }
   if (command === "today") {
-    return composeToday({ day, dayBlock: ctx.dayBlock, dueToday: data.dueToday, focus: data.focus });
+    return composeToday({ day, dayBlock: ctx.dayBlock, dueToday: data.dueToday, focus: data.focus, reminders: await remFor() });
   }
   if (command === "week") {
     const due = await env.DB
@@ -4826,6 +4865,10 @@ async function runBriefing(env: Env, force = false): Promise<string> {
     const modes = await loadModes(env.DB);
     const dayBlock = composeDay(schedules, exceptions, modes, today);
 
+    // Due-today reminders (Phase 4 integration) — deterministic, same
+    // block shape as /schedule; the model is told it is already shown.
+    const remBlock = formatUpcomingReminders(await upcomingReminderRows(env.DB, chatId, today), Date.now());
+
     // Priority engine + decision journal context (Phase 2 + 5).
     const fd = await loadFocusData(env, today);
     const focusBlock = focusLines(fd.focus, 3, 0);
@@ -4844,9 +4887,10 @@ async function runBriefing(env: Env, force = false): Promise<string> {
         content:
           `Write today's operations briefing (${today}, Asia/Kolkata). Be concrete and short — max 8 lines. ` +
           `Cover: top priorities, upcoming deadlines, anything that needs attention. Do not invent items; ` +
-          `use only what is given. The schedule block below is already shown to the user — do not repeat it, ` +
-          `but DO mention if a priority conflicts with it. Mention decisions due for review at the end.\n\n` +
+          `use only what is given. The schedule and reminders blocks below are already shown to the user — do not repeat them, ` +
+          `but DO mention if a priority conflicts with either. Mention decisions due for review at the end.\n\n` +
           `SCHEDULE (verbatim):\n${dayBlock}\n\n` +
+          `REMINDERS DUE TODAY (verbatim):\n${remBlock || "(none)"}\n\n` +
           `RANKED FOCUS (scores from the priority engine, already explained — summarize, don't re-explain):\n${focusBlock || "(none)"}\n\n` +
           `Decisions due for review:\n${decisionLines || "(none)"}\n\n` +
           `Active records:\n${fmtRows(active)}\nUpcoming commitments:\n${dueLines || "(none)"}`,
@@ -4859,7 +4903,8 @@ async function runBriefing(env: Env, force = false): Promise<string> {
       await releaseRun(env.DB, "briefing", today);
       return `failed: empty LLM response (${JSON.stringify(resp).slice(0, 200)})`;
     }
-    await sendText(env, chatId, `ORBIT briefing — ${today}\n\n${dayBlock}\n\n${text}`);
+    const remShown = remBlock ? `\n\n${remBlock}` : "";
+    await sendText(env, chatId, `ORBIT briefing — ${today}\n\n${dayBlock}${remShown}\n\n${text}`);
     await finishRun(env.DB, "briefing", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
@@ -4873,12 +4918,14 @@ async function runBriefing(env: Env, force = false): Promise<string> {
 // Deterministic morning check (06:00 IST): overdue escalation, stalled
 // projects, tomorrow's conflicts, decisions due. NO model call — structure
 // and content are computed, so it costs nothing and can't hallucinate.
-async function runProactive(env: Env, force = false): Promise<string> {
+// dry=true composes and returns the message without claiming the day or
+// sending (verification endpoint: /internal/proactive?dry=1).
+async function runProactive(env: Env, force = false, dry = false): Promise<string> {
   const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
   if (!home) return "skipped: no home chat yet";
   const chatId = Number(home.value);
   const today = todayIST();
-  if (!(await claimRun(env.DB, "proactive", today, force))) return `skipped: proactive already ran on ${today}`;
+  if (!dry && !(await claimRun(env.DB, "proactive", today, force))) return `skipped: proactive already ran on ${today}`;
 
   try {
     const fd = await loadFocusData(env, today);
@@ -4909,15 +4956,31 @@ async function runProactive(env: Env, force = false): Promise<string> {
       lines.push("", `Decisions due for review: ${fd.decisionsDue} (/review)`);
     }
 
+    // Phase 4 integration: delivery failures are silent in Telegram (the
+    // alarm never arrived) — escalate them here so they are never lost.
+    const failedRems = await env.DB
+      .prepare(
+        "SELECT id, title, last_error FROM reminders WHERE chat_id = ? AND status = 'failed' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 5",
+      )
+      .bind(chatId, new Date(Date.now() - 24 * 3_600_000).toISOString())
+      .all<{ id: string; title: string; last_error: string | null }>();
+    const failedList = failedRems.results ?? [];
+    if (failedList.length) {
+      lines.push("", "Reminders that failed to deliver (re-create or fix):");
+      for (const f of failedList) lines.push(`- ${f.title} (${f.id})${f.last_error ? ` — ${f.last_error}` : ""}`);
+    }
+
     if (!lines.length) {
+      if (dry) return "quiet: nothing needs attention";
       await finishRun(env.DB, "proactive", today, "quiet");
       return "quiet: nothing needs attention";
     }
+    if (dry) return `ORBIT check — ${today}\n\n${lines.join("\n")}`;
     await sendText(env, chatId, `ORBIT check — ${today}\n\n${lines.join("\n")}`);
     await finishRun(env.DB, "proactive", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
-    await releaseRun(env.DB, "proactive", today);
+    if (!dry) await releaseRun(env.DB, "proactive", today);
     throw e;
   }
 }
@@ -4954,6 +5017,13 @@ async function runWeekly(env: Env, force = false): Promise<string> {
     ]);
     const planStats = plannedVsCompleted(planRows.results ?? []);
 
+    // Phase 4: reminder throughput for the week (created / completed / failed).
+    const [remCreated, remCompleted, remFailed] = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) AS n FROM reminders WHERE created_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM reminders WHERE status = 'completed' AND completed_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM reminders WHERE status = 'failed' AND updated_at >= ?").bind(`${weekAgo}T00:00:00`).first<{ n: number }>(),
+    ]);
+
     const overdueRows = await env.DB
       .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date IS NOT NULL AND due_date < ? ORDER BY due_date ASC LIMIT 8")
       .bind(today)
@@ -4964,10 +5034,11 @@ async function runWeekly(env: Env, force = false): Promise<string> {
 
     const weekStats =
       `Week ${weekAgo} → ${today}\n` +
-      `records added: ${added} · commitments closed: ${done} · overdue open: ${overdue}\n` +
+      `records added: ${added?.n ?? 0} · commitments closed: ${done?.n ?? 0} · overdue open: ${overdue?.n ?? 0}\n` +
       `plan items: ${planStats.planned} planned · ${planStats.done} done · ${planStats.postponed} postponed` +
       `${planStats.completionRate != null ? ` · ${planStats.completionRate}% completion` : ""}\n` +
-      `decisions reviewed: ${reviewed} · decisions open: ${openDec} · memory items: ${memCount}`;
+      `decisions reviewed: ${reviewed?.n ?? 0} · decisions open: ${openDec?.n ?? 0} · memory items: ${memCount?.n ?? 0}\n` +
+      `reminders: ${remCreated?.n ?? 0} created · ${remCompleted?.n ?? 0} completed · ${remFailed?.n ?? 0} failed`;
 
     const messages = [
       { role: "system", content: SYSTEM_PROMPT },
@@ -5044,7 +5115,10 @@ export default {
           ? runFollowups
           : runWeekly;
       try {
-        const result = await job(env, url.searchParams.get("force") === "1");
+        // dry=1 (proactive only): compose and return the message without
+        // claiming the day or sending — used to verify section content.
+        const dry = url.searchParams.get("dry") === "1";
+        const result = await job(env, url.searchParams.get("force") === "1", dry);
         return new Response(`${url.pathname.slice(10)} done: ${result}`);
       } catch (e) {
         return new Response(`failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
@@ -5762,7 +5836,7 @@ export default {
               const command = cb.data!.slice("refresh:".length);
               const chatId = cb.message?.chat.id ?? 0;
               if (chatId) {
-                const view = await missionControlView(env, command);
+                const view = await missionControlView(env, command, chatId);
                 const markup = {
                   inline_keyboard: [[{ text: "↻ Refresh", callback_data: `refresh:${command}` }]],
                 };

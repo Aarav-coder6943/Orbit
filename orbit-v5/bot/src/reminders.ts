@@ -666,6 +666,25 @@ export function confirmCreated(id: string, title: string, dueAt: string, nowMs: 
   return `${head}\n${when}${rep}\n${id}`;
 }
 
+/**
+ * Compact "Reminders:" block for day-shaped surfaces (briefing, /schedule,
+ * /status, /today). Takes rows the caller already filtered to one chat and
+ * a due window; renders pending/delivering only — delivered/completed/failed
+ * rows have their own surfaces (/reminders, the proactive check). Returns ""
+ * when nothing is due, so callers can skip the section entirely.
+ */
+export function formatUpcomingReminders(rows: Pick<ReminderRow, "id" | "title" | "due_at" | "kind" | "recurrence" | "status">[], nowMs: number): string {
+  const due = rows
+    .filter((r) => r.status === "pending" || r.status === "delivering")
+    .sort((a, b) => a.due_at.localeCompare(b.due_at));
+  if (!due.length) return "";
+  const lines = due.map((r) => {
+    const rep = r.kind === "recurring" && r.recurrence ? ` [repeats ${describeRecurrence(r.recurrence, recurrenceTimeOf(r.due_at))}]` : "";
+    return `- ${formatDue(r.due_at)} (${formatRelative(r.due_at, nowMs)}) — ${r.title} (${r.id})${rep}`;
+  });
+  return `Reminders:\n${lines.join("\n")}`;
+}
+
 // ---------- Idempotency ----------
 
 /** Same chat + title (case-insensitive) + due time = same reminder. */

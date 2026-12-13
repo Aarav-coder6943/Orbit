@@ -13,6 +13,7 @@ import {
   formatDue,
   formatRelative,
   formatRemindersList,
+  formatUpcomingReminders,
   idempotencyKey,
   nextOccurrenceWithTime,
   parseRecurrence,
@@ -584,6 +585,42 @@ describe("confirmCreated", () => {
   it("includes the recurrence for recurring reminders", () => {
     const out = confirmCreated("orbit-rem-6", "water plants", isoPlus(30), NOW_MS, "recurring", "daily");
     expect(out).toContain("Repeats: daily at 10:30 AM");
+  });
+});
+
+describe("formatUpcomingReminders (Phase 4 day views)", () => {
+  it("returns empty when nothing is due (callers skip the section)", () => {
+    expect(formatUpcomingReminders([], NOW_MS)).toBe("");
+    expect(formatUpcomingReminders([row({ status: "completed" })], NOW_MS)).toBe("");
+    expect(formatUpcomingReminders([row({ status: "failed" })], NOW_MS)).toBe("");
+    expect(formatUpcomingReminders([row({ status: "cancelled" })], NOW_MS)).toBe("");
+  });
+
+  it("lists pending and delivering rows sorted by due time with ids", () => {
+    const rows = [
+      row({ id: "orbit-rem-later", due_at: isoPlus(120), title: "later" }),
+      row({ id: "orbit-rem-soon", due_at: isoPlus(20), title: "soon" }),
+      row({ id: "orbit-rem-delivering", due_at: isoPlus(60), status: "delivering", title: "in flight" }),
+    ];
+    const out = formatUpcomingReminders(rows, NOW_MS);
+    expect(out).toContain("Reminders:");
+    expect(out.indexOf("orbit-rem-soon")).toBeLessThan(out.indexOf("orbit-rem-delivering"));
+    expect(out.indexOf("orbit-rem-delivering")).toBeLessThan(out.indexOf("orbit-rem-later"));
+    expect(out).toContain("in 20m");
+  });
+
+  it("marks recurrence on recurring rows", () => {
+    const out = formatUpcomingReminders(
+      [row({ kind: "recurring", recurrence: "daily", title: "water plants" })],
+      NOW_MS,
+    );
+    expect(out).toContain("[repeats daily at 10:30 AM]");
+  });
+
+  it("hides delivered rows — those live behind the alarm buttons", () => {
+    const out = formatUpcomingReminders([row({ status: "delivered" }), row({ status: "pending" })], NOW_MS);
+    expect(out).toContain("orbit-rem-1");
+    expect(out.match(/orbit-rem-/g)).toHaveLength(1);
   });
 });
 
