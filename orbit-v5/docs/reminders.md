@@ -115,15 +115,38 @@ All state is in D1. A reminder due during downtime fires on the first sweep
 after recovery (within grace), or is honestly expired — never lost, never
 double-sent (claim + `delivering` recovery are guarded by status).
 
+## Day-surface integration (Phase 4)
+
+Due-today reminders are no longer invisible outside `/reminders`:
+
+- **Briefing** (`03:30 IST`) embeds a deterministic `Reminders:` block after
+  the schedule block; the prompt marks it verbatim (already shown — mention
+  only conflicts).
+- **`/schedule`, `/status`, `/today`** append the same block
+  (`formatUpcomingReminders`, pending/delivering rows due in the IST day,
+  sorted by time). Refresh buttons re-render it too.
+- **Proactive check** (`06:00 IST`) escalates `failed` reminders from the
+  last 24 h — delivery failures are silent in Telegram, so this is the only
+  place they surface without the user asking.
+- **Weekly review** reports `created / completed / failed` counts.
+- Scope is one chat: day views render the requesting chat's reminders;
+  briefing/proactive/weekly use the home chat (a failed row on another
+  chat — e.g. the bad-chat test — never leaks into the home briefing).
+
+Verification: `GET /internal/proactive?key=…&dry=1` and
+`GET /internal/briefing?key=…&dry=1` return the composed message without
+claiming the day or sending.
+
 ## Testing
 
-- **Unit (93, `bot/tests/reminders.test.ts`):** relative/explicit/day/bare
+- **Unit (97, `bot/tests/reminders.test.ts`):** relative/explicit/day/bare
   time parsing incl. clarify and past-date paths, title splitting,
   recurrence parsing (incl. the single-group `daily` trap), occurrence
   arithmetic (weekend skip, weekly weekday, strictly-future), state-machine
   guards (no skipping delivery confirmation, no resurrecting terminal
   states), sweep classification (claim/expire/advance/recover/skip per
-  status+age), button token parsing + round-trip, formatting, idempotency
+  status+age), button token parsing + round-trip, formatting (incl.
+  `formatUpcomingReminders` for the day views), idempotency
   keys, reschedule-prompt validation.
 - **Live (after deploy):** create → fire → state check via
   `/internal/reminders?state=1`; double-trigger the sweep to prove no

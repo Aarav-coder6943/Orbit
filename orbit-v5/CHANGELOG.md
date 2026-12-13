@@ -99,6 +99,27 @@ same Worker, same D1, additive migrations only).
   display text unchanged.
 - Tests: 22 new bot + 9 new desktop (**550 bot + 116 desktop** green).
 
+### Phase 4 - Integration - `v5-phase4`, 2026-12-13
+
+- Due-today reminders now ride every day-shaped surface: briefing, `/schedule`,
+  `/status`, `/today` (incl. refresh buttons) embed a deterministic
+  `Reminders:` block (`formatUpcomingReminders`); the briefing prompt marks it
+  verbatim so the model only mentions conflicts.
+- Proactive check (06:00 IST) escalates reminders that failed delivery in the
+  last 24 h — delivery failures are otherwise silent in Telegram.
+- Weekly review reports reminder throughput (created / completed / failed).
+- Day views are chat-scoped; briefing/proactive/weekly use the home chat, so
+  rows on other chats never leak (verified: bad-chat test row excluded).
+- Desktop agent cutover: scheduled task `ORBIT-Desktop-Agent` re-registered
+  against `orbit-v5/desktop` (was orbit-v4); agent rebuilt and running.
+- Bug fix: weekly-review stats interpolated D1 row objects (`records added:
+  [object Object]`); all counts now unwrap `.n` — the job had never run
+  before v5 (weekly cron is Sunday), so the bug was latent until now.
+- Verification endpoints: `/internal/proactive?dry=1` and
+  `/internal/briefing?dry=1` return the composed message without claiming the
+  day or sending.
+- Tests: 5 new (**555 bot + 116 desktop** green).
+
 ## [4.0.0] - 2026-12-09
 
 All six roadmap phases (`docs/assessment.md` §8) are shipped, live-verified

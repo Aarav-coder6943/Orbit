@@ -4839,12 +4839,12 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
   }
 }
 
-async function runBriefing(env: Env, force = false): Promise<string> {
+async function runBriefing(env: Env, force = false, dry = false): Promise<string> {
   const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
   if (!home) return "skipped: no home chat yet"; // never messaged yet
   const chatId = Number(home.value);
   const today = todayIST();
-  if (!(await claimRun(env.DB, "briefing", today, force))) return `skipped: briefing already ran on ${today}`;
+  if (!dry && !(await claimRun(env.DB, "briefing", today, force))) return `skipped: briefing already ran on ${today}`;
 
   try {
     const active = await listRecords(env.DB, undefined, "active", 30);
@@ -4900,15 +4900,17 @@ async function runBriefing(env: Env, force = false): Promise<string> {
     const resp = await callLLM(env, await withPersona(env, messages));
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
-      await releaseRun(env.DB, "briefing", today);
+      if (!dry) await releaseRun(env.DB, "briefing", today);
       return `failed: empty LLM response (${JSON.stringify(resp).slice(0, 200)})`;
     }
     const remShown = remBlock ? `\n\n${remBlock}` : "";
-    await sendText(env, chatId, `ORBIT briefing — ${today}\n\n${dayBlock}${remShown}\n\n${text}`);
+    const message = `ORBIT briefing — ${today}\n\n${dayBlock}${remShown}\n\n${text}`;
+    if (dry) return message;
+    await sendText(env, chatId, message);
     await finishRun(env.DB, "briefing", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
-    await releaseRun(env.DB, "briefing", today);
+    if (!dry) await releaseRun(env.DB, "briefing", today);
     throw e;
   }
 }
@@ -5081,7 +5083,7 @@ export default {
         return new Response("forbidden", { status: 403 });
       }
       try {
-        const result = await runBriefing(env, url.searchParams.get("force") === "1");
+        const result = await runBriefing(env, url.searchParams.get("force") === "1", url.searchParams.get("dry") === "1");
         return new Response(`briefing done: ${result}`);
       } catch (e) {
         return new Response(`briefing failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
