@@ -9,9 +9,10 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 5.0 released — personality, reminders, voice overhaul, cross-surface
-integration. See `docs/assessment.md` for the architecture audit and roadmap,
-`docs/personality.md` for 5.0 Phase 1 details,
+ORBIT 5.1 released — human interaction engine: dialogue state, natural
+responses, calibrated personality, proactive check-ins. See
+`docs/assessment.md` for the architecture audit and roadmap,
+`docs/personality.md` for personality details,
 `docs/reminders.md` for 5.0 Phase 2 details,
 `docs/voice.md` for Phase 1 details, `docs/device.md` for Phase 2 details,
 `docs/agent.md` for Phase 3 details, `docs/watchtower.md` for Phase 4 details,
@@ -19,6 +20,8 @@ integration. See `docs/assessment.md` for the architecture audit and roadmap,
 `docs/voice-desktop.md` for Phase 6 details,
 `docs/v4-report.md` for the full ORBIT 4.0 report,
 `docs/v5-report.md` for the full ORBIT 5.0 report,
+`docs/v5.1-diagnosis.md` for the 5.1 pre-implementation audit,
+`docs/v5.1-report.md` for the full ORBIT 5.1 report,
 `CHANGELOG.md` for release history,
 `docs/v3-plan.md` for the v3 roadmap.
 
@@ -42,8 +45,14 @@ integration. See `docs/assessment.md` for the architecture audit and roadmap,
 | 5.0-3 | Voice overhaul: diagnosis-led, confidence tiers, shared intent, TTS polish | ✅ 2026-12-13 |
 | 5.0-4 | Integration: personality × reminders × voice across every surface | ✅ 2026-12-13 |
 | 5.0-5 | Test matrix, security regression, docs, ORBIT 5.0 report | ✅ 2026-12-13 |
+| 5.1-0 | Conversational audit: traced message path, evidence-backed diagnosis | ✅ 2026-12-15 |
+| 5.1-1 | Dialogue state: pending questions, deterministic follow-up resolution, grounding (migration `0016`) | ✅ 2026-12-15 |
+| 5.1-2 | Natural responses: central reply polish, social fast-path (0 model calls), conversational prompt rules | ✅ 2026-12-15 |
+| 5.1-3 | Personality calibration: project/technical contexts, humour table, robotic-phrase bans, repair rules | ✅ 2026-12-15 |
+| 5.1-4 | Proactive check-ins: grounded candidates, frequency caps, quiet hours, `/proactive` + `/quiet` | ✅ 2026-12-15 |
+| 5.1-5 | Efficiency metrics + conversational evaluation suite + ORBIT 5.1 report | ✅ 2026-12-15 |
 
-Run tests: `cd bot && npm test` (555 unit tests) and `cd desktop && npm test` (116 agent tests).
+Run tests: `cd bot && npm test` (641 unit tests) and `cd desktop && npm test` (116 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 Deploy: `cd bot && npx wrangler deploy` (from `orbit-v5/bot` — same Worker, same D1).
@@ -108,6 +117,8 @@ Orbit/
 | `/discover` | On-demand discovery briefing (once/day, then replays stored one) |
 | `/interests` | Tracked research interests |
 | `/personality` | Tone config: humour, verbosity, formality, emoji, sarcasm (set: `/personality humour=low`) |
+| `/proactive` | Casual check-in controls: status, `/proactive off` (operational updates unaffected), `/proactive 3` (weekly cap) |
+| `/quiet` | Pause casual check-ins: `/quiet 8h`, `/quiet until 7pm`, `/quiet off` |
 | `/remind` | Create a reminder: `/remind in 45 minutes submit homework`, `/remind every day at 9am water plants` |
 | `/reminders` | List reminders grouped by state, with ids and buttons on firing (Done / Snooze / Reschedule / Stop) |
 | `/cancelreminder` | Cancel by id: `/cancelreminder orbit-rem-0001` |
@@ -132,12 +143,12 @@ Orbit/
 | 00:30 daily | 06:00 | Proactive check (deterministic, free): overdue, stalls, conflicts |
 | 02:30 daily | 08:00 | Operations briefing + follow-up digest (briefing = 1 model call; follow-ups deterministic) |
 | 14:00 Sun | 20:00 Sun | Weekly review (stats + 1 model call) |
-| 14:30 daily | 20:30 | Discovery briefing (interest-ranked radar) |
+| 14:30 daily | 20:00 | Discovery briefing (interest-ranked radar) + casual check-in (deterministic, capped) |
 
 - Manual triggers (key-protected): `/internal/briefing`, `/internal/discovery`,
   `/internal/proactive`, `/internal/weekly`, `/internal/followups`,
-  `/internal/plan`, `/internal/view?cmd=…` (schedule|memory|review|plan|
-  mission|stats|projects).
+  `/internal/checkin`, `/internal/plan`, `/internal/view?cmd=…`
+  (schedule|memory|review|plan|mission|stats|projects).
 - Deploy changes: `cd bot && npx wrangler deploy`.
 - Backups: `scripts/backup.ps1`, run daily at 21:00 via Scheduled Task
-  `ORBIT-Daily-Backup` (dumps all 15 D1 tables to OneDrive).
+  `ORBIT-Daily-Backup` (dumps all 27 D1 tables to OneDrive).

@@ -99,3 +99,15 @@ Local: scripts/backup.ps1 (daily 21:00) → git + OneDrive mirror + D1 JSON dump
    cross-surface integration. Same Worker, same D1, additive migrations
    only (`0014`, `0015`); `orbit-v4/` stays frozen as the rollback
    baseline. Report: `docs/v5-report.md`.
+4. **ORBIT 5.1 — Human Interaction Engine** (2026-12-15): still the same
+   Worker and D1, one additive migration (`0016`: `dialogue_state`,
+   `proactive_log`). The change is a new *layer* between input and the
+   model, not a new service: `conversation.ts` (pending-state lifecycle,
+   deterministic follow-up resolution, grounding notes), `compose.ts`
+   (reply polish + social fast-path with 0 LLM calls), `proactive.ts`
+   (check-in eligibility: caps, quiet hours, duplicate prevention) — all
+   pure and unit-tested — wired into `handleMessage`'s single pipeline
+   (text, Telegram voice and desktop voice still converge there).
+   Deterministic resume reuses the reminder parser as the single writer
+   and honours `voiceToolGate`. Preceded by an audit
+   (`docs/v5.1-diagnosis.md`); report: `docs/v5.1-report.md`.

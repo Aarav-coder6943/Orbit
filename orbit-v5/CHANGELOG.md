@@ -7,6 +7,120 @@ ORBIT 1.0-3.0 predate this file: their history lives in git and in the
 frozen `orbit-v1/`-`orbit-v3/` snapshots (see the repository root README).
 Each phase shipped with its own doc, tests, tag and rollback plan.
 
+## [5.1.0] - 2026-12-15
+
+ORBIT 5.1 — Human Interaction Engine. Same Worker, same D1, additive
+migration `0016` only. Preceded by an evidence-based audit
+(`docs/v5.1-diagnosis.md`) before any architecture change.
+
+### Phase 0 - Conversational audit - 2026-12-15
+
+- Traced the live message path (webhook → commands → history → persona →
+  tool loop → reply) and probed the deployed Worker. Verdict: routing,
+  tools and the single text/voice pipeline are sound; what was missing is
+  the conversational layer — no post-processing, no dialogue state, no
+  naturalness rules in the prompt, no humour calibration examples, no
+  cheap path for social messages, proactive = operational-only.
+- Evidence: 3/5 replies leaked markdown, a factual date slip survived,
+  "thanks" burned a full LLM call, zero humour in casual replies.
+  Full findings in `docs/v5.1-diagnosis.md`.
+
+### Phase 1 - Conversational intelligence - 2026-12-15
+
+- New `conversation.ts` (pure): dialogue state model — pending question
+  (open or reminder-awaiting-time), topic, recent tool ops, last proactive
+  ref — with 30-minute pending TTL, replace-not-stack semantics and
+  corruption-safe `normalizeDialogue`.
+- Migration `0016` (additive): `dialogue_state` (one row per chat, survives
+  restarts and history trimming) and `proactive_log` (sends, triggers,
+  replies).
+- Deterministic follow-up resolution where the parser owns the structure:
+  dismissals ("never mind"), complete-time answers, stored-partial merges
+  ("friday" + "seven" + "evening"), clarify pass-through with an ask cap.
+  Everything else reaches the model with a grounding note — never a guess.
+- Word-hour normalization ("seven" → "7") so spoken-style answers parse.
+- `create_reminder` with no time now returns a clarify (with a
+  machine-readable title suffix) instead of an error, so turn 1 already
+  records the pending question.
+- Open-question capture: a question-shaped reply (including trailing
+  parenthetical examples) becomes the next pending state.
+- Security preserved: the deterministic resume path runs through
+  `voiceToolGate` — low-confidence voice never creates a reminder without
+  confirmation.
+
+### Phase 2 - Natural responses - 2026-12-15
+
+- New `compose.ts` (pure): `polishReply` — the single post-processing
+  layer between model and Telegram (strips **bold**, `code`, ~~strike~~,
+  rewrites markdown links, collapses blank lines; conservative: single
+  `*`/`_` untouched). Markdown-leak rate in live probes: 0/9 (v5.0: 3/5).
+- Social fast-path: purely phatic messages ("thanks", "good morning", …)
+  with nothing pending get a deterministic persona reply — **0 LLM calls**
+  (measured: `llm` counter unchanged, 0.5s vs 2–10s), day-keyed wording
+  rotation, part-of-day-aware greetings, plain bank when humour is off or
+  during estop. Messages with real content never get hijacked.
+- SYSTEM_PROMPT gained a Conversation section: plain text, banned openers
+  ("Certainly!"…), banned closers ("Anything else…"), varied confirmations,
+  no mid-conversation greetings, length matching, short-answer handling,
+  repair rules, "react without acting", never claim unverified success.
+
+### Phase 3 - Personality calibration - 2026-12-15
+
+- Two new contexts: `project` (humour capped medium) and `technical`
+  (capped low), classified after focused so existing classifications are
+  unchanged. Calibration table: casual = configured (default high),
+  project = moderate, technical = occasional, task = light, emergency = none.
+- Persona block now carries explicit "how to sound like a person"
+  calibration, natural-reply rules (robotic-phrase bans, length matching),
+  and conversational repair (acknowledge corrections, never defend, never
+  re-ask supplied info).
+
+### Phase 4 - Proactive communication - 2026-12-15
+
+- New `proactive.ts` (pure): send eligibility — casual check-ins only
+  (operational/discovery/project are never silenced by `/proactive off`),
+  max 2/week rolling, min 24h gap, quiet hours 21:00–07:00 IST,
+  `/quiet` pause, absolute duplicate-trigger prevention for every category.
+- Grounded candidates only: quiet-day (nothing due), due-today (real count),
+  absence (≥3 days of real message silence). No invented events; wording
+  is day-rotated, humour-aware and always reflects the actual signal.
+- `runCasualCheckin` rides the existing 14:30 UTC slot (free-plan cron cap
+  is 5): separate `cron_runs` claim, zero LLM calls, one message max.
+- Reply continuity: every proactive send records its real trigger in
+  `proactive_log` + `dialogue_state`; the first reply consumes the ref,
+  marks `replied_at`, and grounds the model on the exact trigger.
+- Controls: `/proactive [on|off|N]`, `/quiet [off|Nh|until <time>]`
+  (deterministic, 0 model calls), config in `meta.proactive`.
+
+### Phase 5 - Efficiency - 2026-12-15
+
+- Social turns cost 0 model calls (measured), deterministic follow-ups
+  cost 0, commands cost 0.
+- New counters: `tokens:<day>` (cumulative usage), `turns:<day>`,
+  `social:<day>` alongside the existing `llm:<day>`.
+- Tool execution stays separate from composition; `polishReply` is
+  deterministic.
+
+### Phase 6 - Testing - 2026-12-15
+
+- Baseline preserved: 555 bot + 116 desktop tests untouched and green.
+- 86 new tests (641 bot total): `conversation.test.ts` (36, incl. the
+  scripted Friday→Seven→Evening multi-turn dialogue with final-state
+  assertions), `compose.test.ts` (16), `proactive.test.ts` (25),
+  personality calibration additions (9).
+- Live evaluation against the deployed Worker (actual responses, not
+  prompt assertions): fast-path 0-call, grounded 3-turn create dialogue,
+  deterministic dismiss, check-in dry+real+duplicate, reply continuity,
+  0/9 markdown leaks — all recorded in `docs/v5.1-report.md`.
+
+### Phase 7 - Docs and release - 2026-12-15
+
+- `docs/v5.1-report.md` (diagnosis, architecture, capabilities, proactive
+  behaviour, configuration, performance, evaluation, limitations, rollback),
+  README, architecture log, personality docs, this changelog.
+- Backup script: `reminders` (missed in 5.0), `dialogue_state` and
+  `proactive_log` added to the export list.
+
 ## [5.0.0] - 2026-12-13
 
 ORBIT 5.0 develops in `orbit-v5/` (forked from the frozen `orbit-v4/`,
