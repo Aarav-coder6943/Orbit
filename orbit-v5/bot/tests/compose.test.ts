@@ -65,12 +65,19 @@ describe("classifySocial", () => {
     expect(classifySocial("bye")).toBe("bye");
     expect(classifySocial("ok")).toBe("ack");
     expect(classifySocial("lol")).toBe("reaction");
+    // 5.1 health fix: presence checks answered without an LLM call.
+    expect(classifySocial("you there?")).toBe("presence");
+    expect(classifySocial("Hey orbit you there?")).toBe("presence");
+    expect(classifySocial("are you there")).toBe("presence");
+    expect(classifySocial("still there?")).toBe("presence");
   });
 
   it("never hijacks a message with real content", () => {
     expect(classifySocial("thanks, and remind me to call mom")).toBeNull();
     expect(classifySocial("ok what about friday")).toBeNull();
     expect(classifySocial("thanks for the reminder — set it for 7pm")).toBeNull();
+    expect(classifySocial("are you there in the morning?")).toBeNull();
+    expect(classifySocial("you there? also remind me to eat")).toBeNull();
     expect(classifySocial("")).toBeNull();
     expect(classifySocial("x".repeat(200))).toBeNull();
   });
@@ -104,12 +111,17 @@ describe("socialReply", () => {
   });
 
   it("never contains claims about facts, dates or observations", () => {
-    for (const kind of ["thanks", "greeting", "bye", "ack", "reaction"] as const) {
+    for (const kind of ["thanks", "greeting", "bye", "ack", "reaction", "presence"] as const) {
       const line = socialReply(kind, WITTY, DAY, 9);
       expect(line).not.toMatch(/\b(reminder|schedule|meeting|deploy|today at|tomorrow)\b/i);
       expect(line).not.toContain("**");
       expect(line).not.toContain("`");
     }
+  });
+
+  it("answers presence checks in both registers", () => {
+    expect(socialReply("presence", PLAIN, DAY)).toBe("Still here.");
+    expect(socialReply("presence", WITTY, DAY)).not.toBe("Still here.");
   });
 });
 

@@ -7,6 +7,46 @@ ORBIT 1.0-3.0 predate this file: their history lives in git and in the
 frozen `orbit-v1/`-`orbit-v3/` snapshots (see the repository root README).
 Each phase shipped with its own doc, tests, tag and rollback plan.
 
+## [5.1.1] - 2026-12-15
+
+Post-release health fixes after a same-day incident.
+
+### Incident
+
+Three consecutive turns (one voice note + two texts, 15:10–15:14 UTC)
+entered the pipeline, incremented `turns`/`llm` counters, then died before
+replying — the user saw nothing for 5+ minutes and Telegram never retried
+(the webhook answers 200 immediately and processes via `waitUntil`).
+Root cause evidence: `dialogue_state.updatedAt` never advanced (the
+`saveDialogue` write never settled — a *hang*, which `try/catch` cannot
+catch) and the OpenRouter fetch had no timeout, so a hung model call also
+meant a turn that never settles. Errors only reached `console.error`,
+which is invisible after the fact without logpush. D1 write latency that
+afternoon was abnormal (measured 9.6 s and 21 s gaps between consecutive
+writes), consistent with a D1 slowness window.
+
+### Fixes
+
+- `dbTimeout()`: every critical D1 read/write in the message path
+  (`loadHistory`, `pushMessage`, `loadDialogue`, `saveDialogue`,
+  `bumpCounter`, the LLM counter) is raced against a 5 s timeout — stale
+  or missing state degrades one turn, it never blocks the reply.
+- OpenRouter `fetch` now has `AbortSignal.timeout(60_000)` — a hung model
+  call becomes a caught error with a visible reply instead of silence.
+- The webhook `waitUntil` catch now sends a fallback message
+  ("Hit an error processing that…") instead of only logging.
+- Voice pipeline: the catch distinguishes transcription failure from a
+  failure inside the reply pipeline — no more false "Couldn't
+  transcribe" messages and no more marking good transcripts as failed.
+- History guard: the model always sees the current message even if the
+  user-row insert was dropped by a write timeout.
+- New `presence` social kind: "Hey orbit you there?" and variants are
+  answered deterministically (0 LLM calls) when nothing is pending.
+
+Verified: 642 bot tests green, typecheck clean, live probes (fast-path
+0-call reply, normal LLM replies, clean `wrangler tail` with zero
+exceptions or timeouts).
+
 ## [5.1.0] - 2026-12-15
 
 ORBIT 5.1 — Human Interaction Engine. Same Worker, same D1, additive

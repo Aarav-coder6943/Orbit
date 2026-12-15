@@ -42,7 +42,7 @@ export function isEmptyReply(text: string): boolean {
 
 // ---------- Social fast-path ----------
 
-export type SocialKind = "thanks" | "greeting" | "bye" | "ack" | "reaction";
+export type SocialKind = "thanks" | "greeting" | "bye" | "ack" | "reaction" | "presence";
 
 /**
  * Whole-message phatic classifier. Strict on purpose: the pattern must be
@@ -60,6 +60,14 @@ const SOCIAL_PATTERNS: Array<{ kind: SocialKind; re: RegExp }> = [
   { kind: "bye", re: /^(bye|goodbye|good night|goodnight|gn|see (ya|you)|later|cya|talk later|gtg)[.!…]*$/i },
   { kind: "ack", re: /^(ok|okay|k|cool|nice|great|perfect|awesome|got it|noted|makes sense|fair)[.!…]*$/i },
   { kind: "reaction", re: /^(lol|lmao|haha|ha|hehe|😂|🤣|wow|omg|no way|bruh)[.!…]*$/i },
+  // Presence checks ("hey orbit you there?") are pure phatic — answering
+  // them costs nothing but a canned line, and the bot name prefix is
+  // allowed so "Hey orbit you there?" matches while any real content
+  // ("are you there in the morning?") falls through to the model.
+  {
+    kind: "presence",
+    re: /^(?:(?:hey|hi|yo|hello|orbit)[,!?\s]+)*(?:you there|are you there|you around|you online|you awake|still there|you back|you live)[.?…]*$/i,
+  },
 ];
 
 export function classifySocial(text: string): SocialKind | null {
@@ -103,6 +111,11 @@ const WITTY_BANK: Record<SocialKind, readonly string[]> = {
     "My work, mostly. But thank you.",
     "A strong reaction. I'll assume it's favourable.",
   ],
+  presence: [
+    "Always was. What do you need?",
+    "Never left — where would I go?",
+    "Here. Waiting on you, actually.",
+  ],
 };
 
 const PLAIN_BANK: Record<SocialKind, readonly string[]> = {
@@ -111,6 +124,7 @@ const PLAIN_BANK: Record<SocialKind, readonly string[]> = {
   bye: ["Bye."],
   ack: ["Noted."],
   reaction: ["Glad you liked it."],
+  presence: ["Still here."],
 };
 
 /** Part of day from an IST hour (0-23) — used for time-appropriate greetings. */

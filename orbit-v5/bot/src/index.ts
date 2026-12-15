@@ -1489,28 +1489,69 @@ async function resolveDecision(env: Env, a: Record<string, unknown>): Promise<st
 
 // ---------- History ----------
 
+// ORBIT 5.1 health fix (2026-12-15 incident): D1 writes occasionally HANG
+// instead of erroring — saveDialogue never settled, the waitUntil turn died
+// silently and the user saw no reply at all (a try/catch cannot catch a
+// hang). Every critical read/write in the message path is raced against a
+// short timeout: stale or missing state degrades the turn, it never blocks
+// the reply. Errors and timeouts are logged for wrangler tail.
+const DB_TIMEOUT_MS = 5_000;
+
+function dbTimeout<T>(label: string, p: Promise<T>, ms = DB_TIMEOUT_MS): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timed = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      console.error(`${label}: db timeout after ${ms}ms`);
+      resolve(null);
+    }, ms);
+  });
+  return Promise.race([
+    p.then(
+      (v) => {
+        if (timer) clearTimeout(timer);
+        return v;
+      },
+      (e) => {
+        if (timer) clearTimeout(timer);
+        console.error(label, e);
+        return null;
+      },
+    ),
+    timed,
+  ]);
+}
+
 async function loadHistory(db: D1Database, chatId: number) {
-  const rows = await db
-    .prepare("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?")
-    .bind(chatId, HISTORY_LIMIT)
-    .all<{ role: "user" | "assistant"; content: string }>();
-  return (rows.results ?? []).reverse().map((r) => ({ role: r.role, content: r.content }));
+  const rows = await dbTimeout(
+    "loadHistory",
+    db
+      .prepare("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?")
+      .bind(chatId, HISTORY_LIMIT)
+      .all<{ role: "user" | "assistant"; content: string }>(),
+  );
+  return (rows?.results ?? []).reverse().map((r) => ({ role: r.role, content: r.content }));
 }
 
 async function pushMessage(db: D1Database, chatId: number, role: "user" | "assistant", content: string) {
-  await db
-    .prepare("INSERT INTO messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)")
-    .bind(chatId, role, content, new Date().toISOString())
-    .run();
+  await dbTimeout(
+    "pushMessage",
+    db
+      .prepare("INSERT INTO messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)")
+      .bind(chatId, role, content, new Date().toISOString())
+      .run(),
+  );
   // trim to the newest HISTORY_LIMIT*2 rows
-  await db
-    .prepare(
-      `DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
-         SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?
-       )`,
-    )
-    .bind(chatId, chatId, HISTORY_LIMIT * 2)
-    .run();
+  await dbTimeout(
+    "pushMessage:trim",
+    db
+      .prepare(
+        `DELETE FROM messages WHERE chat_id = ? AND id NOT IN (
+           SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?
+         )`,
+      )
+      .bind(chatId, chatId, HISTORY_LIMIT * 2)
+      .run(),
+  );
 }
 
 // ---------- Dialogue state (ORBIT 5.1 Phase 1) ----------
@@ -1521,12 +1562,12 @@ async function pushMessage(db: D1Database, chatId: number, role: "user" | "assis
 // pending and oversized fields degrade to a clean state, never to a crash.
 
 async function loadDialogue(db: D1Database, chatId: number): Promise<DialogueState> {
+  const row = await dbTimeout(
+    "loadDialogue",
+    db.prepare("SELECT state_json FROM dialogue_state WHERE chat_id = ?").bind(chatId).first<{ state_json: string }>(),
+  );
+  if (!row) return emptyDialogue(new Date().toISOString());
   try {
-    const row = await db
-      .prepare("SELECT state_json FROM dialogue_state WHERE chat_id = ?")
-      .bind(chatId)
-      .first<{ state_json: string }>();
-    if (!row) return emptyDialogue(new Date().toISOString());
     return normalizeDialogue(JSON.parse(row.state_json), Date.now());
   } catch {
     return emptyDialogue(new Date().toISOString());
@@ -1534,8 +1575,11 @@ async function loadDialogue(db: D1Database, chatId: number): Promise<DialogueSta
 }
 
 async function saveDialogue(db: D1Database, chatId: number, state: DialogueState): Promise<void> {
-  try {
-    await db
+  // Best-effort by design: a failed or hung save degrades dialogue state
+  // for one turn, it must never block the reply (dbTimeout logs the cause).
+  await dbTimeout(
+    "saveDialogue",
+    db
       .prepare(
         `INSERT INTO dialogue_state (chat_id, state_json, updated_at, expires_at)
          VALUES (?, ?, ?, ?)
@@ -1545,11 +1589,8 @@ async function saveDialogue(db: D1Database, chatId: number, state: DialogueState
            expires_at = excluded.expires_at`,
       )
       .bind(chatId, JSON.stringify(state), state.updatedAt, new Date(Date.now() + 24 * 3_600_000).toISOString())
-      .run();
-  } catch (e) {
-    // Dialogue is an enhancement — a failed save must never block a reply.
-    console.log("dialogue save failed", e);
-  }
+      .run(),
+  );
 }
 
 /** Mark the chat's unanswered proactive sends as replied (reply continuity). */
@@ -1586,13 +1627,15 @@ async function loadProactiveSendRecords(db: D1Database, chatId: number): Promise
 
 /** Phase 5 metrics: one counter row per UTC day, no queries beyond the upsert. */
 async function bumpCounter(db: D1Database, name: string, by = 1): Promise<void> {
-  await db
-    .prepare(
-      "INSERT INTO counters (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = value + ?",
-    )
-    .bind(name, by, by)
-    .run()
-    .catch(() => {});
+  await dbTimeout(
+    "bumpCounter",
+    db
+      .prepare(
+        "INSERT INTO counters (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = value + ?",
+      )
+      .bind(name, by, by)
+      .run(),
+  );
 }
 
 // ---------- LLM ----------
@@ -1624,12 +1667,15 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promis
   const dayKey = `llm:${new Date().toISOString().slice(0, 10)}`;
   const limit = llmDailyLimit(env);
   for (const model of attempts) {
-    const used = await env.DB
-      .prepare(
-        "INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
-      )
-      .bind(dayKey)
-      .first<{ value: number }>();
+    const used = await dbTimeout(
+      "llmCounter",
+      env.DB
+        .prepare(
+          "INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
+        )
+        .bind(dayKey)
+        .first<{ value: number }>(),
+    );
     if ((used?.value ?? 1) > limit) throw new Error("LLM_DAILY_LIMIT");
     const body = {
       model,
@@ -1644,6 +1690,12 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promis
         "content-type": "application/json",
       },
       body: JSON.stringify(body),
+      // ORBIT 5.1 health fix: free-model endpoints occasionally hang for
+      // minutes. Without a timeout the waitUntil turn never settles, the
+      // isolate is terminated and the user sees NO reply at all (2026-12-15
+      // incident: 3 turns lost this way). A hung call now becomes a caught
+      // error with a visible reply instead of silence.
+      signal: AbortSignal.timeout(60_000),
     });
     if (res.status === 429) throw new Error("QUOTA");
     if (!res.ok) {
@@ -3123,6 +3175,12 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   await pushMessage(env.DB, chatId, "user", trimmed);
   await bumpCounter(env.DB, `turns:${todayIST()}`);
   const history = await loadHistory(env.DB, chatId);
+  // ORBIT 5.1 health fix: the model must see this message even when the
+  // user-row insert above was dropped by the write timeout — otherwise a
+  // D1 hiccup would produce a reply to a message the model never saw.
+  if (!history.length || history[history.length - 1]?.content !== trimmed) {
+    history.push({ role: "user", content: trimmed });
+  }
 
   // ORBIT 5.0 Phase 3: read back the voice marker from THIS message (null
   // for typed text → text is never gated). Enforced per tool call below.
@@ -3451,9 +3509,20 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     const captured = captureOpenQuestion(safeReply, now.toISOString());
     if (captured) nextDlg = setPending(nextDlg, captured, "conversation", now.toISOString());
   }
-  await saveDialogue(env.DB, chatId, nextDlg);
+  // ORBIT 5.1 health fix: persistence is best-effort — a D1 hiccup must
+  // never swallow the reply itself (2026-12-15 incident). Log and keep
+  // going: the user still gets the answer, dialogue state rebuilds next turn.
+  try {
+    await saveDialogue(env.DB, chatId, nextDlg);
+  } catch (e) {
+    console.error("saveDialogue", e);
+  }
 
-  await pushMessage(env.DB, chatId, "assistant", safeReply);
+  try {
+    await pushMessage(env.DB, chatId, "assistant", safeReply);
+  } catch (e) {
+    console.error("pushMessage", e);
+  }
   await sendText(env, chatId, safeReply);
 }
 
@@ -3577,6 +3646,12 @@ async function processVoiceNote(
   if (!claimed) return; // duplicate — a run already exists for this file
   await updateVoiceNote(env.DB, file.file_unique_id, { status: "processing" });
 
+  // ORBIT 5.1 health fix: distinguishes "transcription failed" from
+  // "the reply pipeline failed after a successful transcript" — the old
+  // catch blamed transcription for every error and marked a good
+  // transcript as failed.
+  let pipelineReached = false;
+
   try {
     // 3. Download. Telegram file URLs are short-lived and occasionally flake.
     //    The reported file_size is advisory — the real byte count is checked here.
@@ -3625,17 +3700,22 @@ async function processVoiceNote(
     //    and the prompt's voice rule (heard dates are confirmed, never trusted).
     //    The marker carries the confidence tier — the tool loop reads it back
     //    and deterministically blocks writes on `low` (Phase 3).
+    pipelineReached = true;
     await handleMessage(env, chatId, userId, wrapTranscript(outcome.text, markerLanguage, confidence));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await updateVoiceNote(env.DB, file.file_unique_id, {
-      status: "failed",
-      error: msg.slice(0, 300),
-      processed: true,
-    }).catch(() => undefined);
-    const reply = msg.startsWith("too_large")
-      ? "That voice note is over the 10 MB limit. Send a shorter one, or type your message."
-      : "Couldn't transcribe that voice note — the download or speech recognition failed. Please try again, or type your message.";
+    if (!pipelineReached) {
+      await updateVoiceNote(env.DB, file.file_unique_id, {
+        status: "failed",
+        error: msg.slice(0, 300),
+        processed: true,
+      }).catch(() => undefined);
+    }
+    const reply = pipelineReached
+      ? "Hit an error processing that — try again in a moment."
+      : msg.startsWith("too_large")
+        ? "That voice note is over the 10 MB limit. Send a shorter one, or type your message."
+        : "Couldn't transcribe that voice note — the download or speech recognition failed. Please try again, or type your message.";
     await sendText(env, chatId, reply);
   }
 }
@@ -6296,10 +6376,17 @@ export default {
         const allowed = env.ALLOWED_USERS.split(",").map((s) => s.trim());
         if (msg.from && allowed.includes(String(msg.from.id))) {
           // Process via waitUntil: Telegram gets its 200 fast, we finish the turn after.
+          // ORBIT 5.1 health fix: any uncaught error used to vanish into the
+          // logs and the user saw nothing. Now we still try to tell them.
           ctx.waitUntil(
-            handleMessage(env, msg.chat.id, msg.from.id, msg.text).catch((e) =>
-              console.error("handleMessage", e),
-            ),
+            handleMessage(env, msg.chat.id, msg.from.id, msg.text).catch(async (e) => {
+              console.error("handleMessage", e);
+              try {
+                await sendText(env, msg.chat.id, "Hit an error processing that — try again in a moment.");
+              } catch {
+                // Telegram unreachable too — nothing more we can do.
+              }
+            }),
           );
         }
       }
