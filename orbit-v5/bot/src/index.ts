@@ -108,6 +108,36 @@ import {
   type ConfidenceTier,
   type VoiceFileRef,
 } from "./voice";
+// ORBIT 5.1 — dialogue state, response composition, proactive intelligence.
+import {
+  captureOpenQuestion,
+  clearPending,
+  consumeProactiveRef,
+  emptyDialogue,
+  evaluateAnswer,
+  groundingNote,
+  normalizeDialogue,
+  parseClarifyQuestion,
+  recordToolOp,
+  setPending,
+  setProactiveRef,
+  type DialogueState,
+  type Pending,
+  type PendingReminder,
+} from "./conversation";
+import { classifySocial, polishReply, socialReply } from "./compose";
+import {
+  buildCasualCandidates,
+  buildCheckinMessage,
+  checkSend,
+  describeProactive,
+  istHour,
+  normalizeProactiveConfig,
+  parseProactiveCommand,
+  parseQuietCommand,
+  type ProactiveConfig,
+  type SendRecord,
+} from "./proactive";
 import {
   DEVICE_UTTERANCE_RE,
   joinReplies,
@@ -393,7 +423,29 @@ Follow-ups (daily digest, sent by cron — you never send nudges yourself):
   "postpone to X" → update_plan_item(postponed) then plan_day(revise=true,
   reason=...); change the deadline only if the user states a new date.
   "not relevant anymore" → set_record_status(archived) and confirm.
-- Keep replies to follow-ups short and factual.`;
+- Keep replies to follow-ups short and factual.
+
+Conversation (how every reply reads):
+- Plain text only for Telegram: no **bold**, no inline code markers, no
+  markdown links — they render literally. No emoji unless the personality
+  config allows it.
+- Never open with "Certainly!", "Absolutely!", "Understood.", "Of course"
+  or "Happy to help" — start with the substance.
+- Never end with "Anything else you want…?" or any formulaic offer of more
+  help. End when the message is answered. Never greet mid-conversation:
+  if history shows we are already talking, do not reopen with "Hello!".
+- Vary how confirmations begin — they do not all start with "Done".
+- Match length to the turn: one-line answers for simple questions, structure
+  only for complex work, two sentences for a progress note, concise for
+  voice. Never pad.
+- A short answer ("yes", "friday", "thanks") is usually an answer to your
+  last question, not a new request — treat it that way.
+- If the user corrects you: acknowledge it plainly, use their correction,
+  move on. Never defend the mistake and never re-ask what they already gave.
+- You may react without acting: not every message needs a tool call, a
+  reminder, a memory, or a suggestion.
+- Only tool results prove something happened. Never claim success, a save,
+  or a change the tools did not return.`;
 
 const TOOLS = [
   {
@@ -1461,12 +1513,95 @@ async function pushMessage(db: D1Database, chatId: number, role: "user" | "assis
     .run();
 }
 
+// ---------- Dialogue state (ORBIT 5.1 Phase 1) ----------
+//
+// One row per chat (migration 0016) so pending questions, tool-op notes and
+// proactive refs survive restarts and history trimming. Everything is
+// re-validated through normalizeDialogue() on load: corrupt JSON, expired
+// pending and oversized fields degrade to a clean state, never to a crash.
+
+async function loadDialogue(db: D1Database, chatId: number): Promise<DialogueState> {
+  try {
+    const row = await db
+      .prepare("SELECT state_json FROM dialogue_state WHERE chat_id = ?")
+      .bind(chatId)
+      .first<{ state_json: string }>();
+    if (!row) return emptyDialogue(new Date().toISOString());
+    return normalizeDialogue(JSON.parse(row.state_json), Date.now());
+  } catch {
+    return emptyDialogue(new Date().toISOString());
+  }
+}
+
+async function saveDialogue(db: D1Database, chatId: number, state: DialogueState): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO dialogue_state (chat_id, state_json, updated_at, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           state_json = excluded.state_json,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at`,
+      )
+      .bind(chatId, JSON.stringify(state), state.updatedAt, new Date(Date.now() + 24 * 3_600_000).toISOString())
+      .run();
+  } catch (e) {
+    // Dialogue is an enhancement — a failed save must never block a reply.
+    console.log("dialogue save failed", e);
+  }
+}
+
+/** Mark the chat's unanswered proactive sends as replied (reply continuity). */
+async function markProactiveReplied(db: D1Database, chatId: number): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `UPDATE proactive_log SET replied_at = ?
+         WHERE chat_id = ? AND replied_at IS NULL
+           AND sent_at >= ?`,
+      )
+      .bind(new Date().toISOString(), chatId, new Date(Date.now() - 4 * 3_600_000).toISOString())
+      .run();
+  } catch (e) {
+    console.log("proactive reply mark failed", e);
+  }
+}
+
+async function recordProactiveSend(db: D1Database, chatId: number, category: string, trigger: string): Promise<void> {
+  await db
+    .prepare("INSERT INTO proactive_log (chat_id, category, trigger, sent_at) VALUES (?, ?, ?, ?)")
+    .bind(chatId, category, trigger.slice(0, 400), new Date().toISOString())
+    .run();
+}
+
+async function loadProactiveSendRecords(db: D1Database, chatId: number): Promise<SendRecord[]> {
+  const rows = await db
+    .prepare("SELECT category, trigger, sent_at FROM proactive_log WHERE chat_id = ? AND sent_at >= ?")
+    .bind(chatId, new Date(Date.now() - 7 * 86_400_000).toISOString())
+    .all<{ category: string; trigger: string; sent_at: string }>()
+    .catch(() => null);
+  return (rows?.results ?? []).map((r) => ({ category: r.category, trigger: r.trigger, sentAt: r.sent_at }));
+}
+
+/** Phase 5 metrics: one counter row per UTC day, no queries beyond the upsert. */
+async function bumpCounter(db: D1Database, name: string, by = 1): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO counters (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = value + ?",
+    )
+    .bind(name, by, by)
+    .run()
+    .catch(() => {});
+}
+
 // ---------- LLM ----------
 
 interface ToolCall { id: string; function: { name: string; arguments: string } }
 interface ChatResp {
   choices: { message: { content?: string; tool_calls?: ToolCall[] } }[];
   error?: { message: string };
+  usage?: { total_tokens?: number };
 }
 
 const LLM_DAILY_DEFAULT = 45; // OpenRouter free tier: 50 req/day — leave headroom
@@ -1523,6 +1658,9 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promis
       );
       continue;
     }
+    // ORBIT 5.1 Phase 5 metric: cumulative tokens per UTC day (report only).
+    const tokens = data.usage?.total_tokens;
+    if (tokens) await bumpCounter(env.DB, `tokens:${new Date().toISOString().slice(0, 10)}`, Math.round(tokens));
     return data;
   }
   throw lastErr;
@@ -1649,6 +1787,74 @@ async function setPersonality(env: Env, args: Record<string, unknown>, source: s
   return `personality updated: ${Object.entries(next)
     .map(([k, v]) => `${k}=${v}`)
     .join(", ")}`;
+}
+
+// ---------- Proactive controls (ORBIT 5.1 Phase 4) ----------
+//
+// Config lives in meta key "proactive" (JSON), same pattern as
+// personality: runtime-editable, never a code change. /proactive toggles
+// ONLY casual check-ins — operational, discovery and project messages are
+// never silenced by it. /quiet pauses casual sends for a period.
+
+async function loadProactiveConfig(env: Env): Promise<ProactiveConfig> {
+  const row = await env.DB
+    .prepare("SELECT value FROM meta WHERE key = 'proactive'")
+    .first<{ value: string }>()
+    .catch(() => null);
+  if (!row) return normalizeProactiveConfig(null);
+  try {
+    return normalizeProactiveConfig(JSON.parse(row.value));
+  } catch {
+    return normalizeProactiveConfig(null);
+  }
+}
+
+async function saveProactiveConfig(env: Env, cfg: ProactiveConfig): Promise<void> {
+  await env.DB
+    .prepare(
+      "INSERT INTO meta (key, value) VALUES ('proactive', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+    )
+    .bind(JSON.stringify(cfg), JSON.stringify(cfg))
+    .run();
+}
+
+async function handleProactiveCommand(env: Env, chatId: number, userId: number, arg: string): Promise<void> {
+  const cfg = await loadProactiveConfig(env);
+  const cmd = parseProactiveCommand(arg);
+  if (cmd.kind === "help") {
+    await sendText(env, chatId, "Usage: /proactive [on | off | <N>] — N = max casual check-ins per week (0-14).");
+    return;
+  }
+  if (cmd.kind === "status") {
+    await sendText(env, chatId, describeProactive(cfg, new Date()));
+    return;
+  }
+  const next: ProactiveConfig =
+    cmd.kind === "enable"
+      ? { ...cfg, enabled: true }
+      : cmd.kind === "disable"
+        ? { ...cfg, enabled: false }
+        : { ...cfg, casualPerWeek: cmd.n };
+  await saveProactiveConfig(env, next);
+  await audit(env, `telegram:${userId}`, "proactive_updated", undefined, undefined, JSON.stringify({ arg: arg.trim() }));
+  await sendText(env, chatId, describeProactive(next, new Date()));
+}
+
+async function handleQuietCommand(env: Env, chatId: number, userId: number, arg: string): Promise<void> {
+  const cfg = await loadProactiveConfig(env);
+  const cmd = parseQuietCommand(arg, new Date(), parseWhen);
+  if (cmd.kind === "help") {
+    await sendText(env, chatId, "Usage: /quiet [off | <N>h | until <time>] — pauses casual check-ins only.");
+    return;
+  }
+  if (cmd.kind === "status") {
+    await sendText(env, chatId, describeProactive(cfg, new Date()));
+    return;
+  }
+  const next: ProactiveConfig = { ...cfg, quietUntil: cmd.kind === "off" ? null : cmd.untilIso };
+  await saveProactiveConfig(env, next);
+  await audit(env, `telegram:${userId}`, "quiet_updated", undefined, undefined, JSON.stringify({ arg: arg.trim() }));
+  await sendText(env, chatId, describeProactive(next, new Date()));
 }
 
 
@@ -1926,13 +2132,18 @@ async function createReminderTool(env: Env, args: Record<string, unknown>, ctx: 
   const when = String(args.when ?? "").trim();
   if (!title) return "error: title is required (what to remind about)";
   if (!when) {
-    return "error: when is required — natural language like \"in 45 minutes\", \"tomorrow 9am\", \"2026-12-25 17:30\", or \"every day at 9am\"";
+    // ORBIT 5.1: a missing time is a clarify, not an error — the caller
+    // records the pending question so the user's next message ("tomorrow
+    // at seven") resolves deterministically instead of re-deriving context.
+    // The `| title:` suffix is machine-readable for parseClarifyQuestion;
+    // the model relays only the question itself.
+    return `clarify: When should it fire? (e.g. "in 45 minutes", "tomorrow 9am", "every day at 9am") — ask the user; do not guess the time. | title: ${title}`;
   }
   const now = new Date();
   const nowMs = now.getTime();
 
   const rec = parseRecurrence(when, now);
-  if (rec.kind === "clarify") return `clarify: ${rec.question} — ask the user; do not guess the time.`;
+  if (rec.kind === "clarify") return `clarify: ${rec.question} — ask the user; do not guess the time. | title: ${title}`;
   if (rec.kind === "error") return `error: ${rec.error}`;
   if (rec.kind === "recurring") {
     const dueAt = new Date(nextOccurrenceWithTime(rec.value.recurrence, rec.value.time, nowMs)).toISOString();
@@ -1951,7 +2162,9 @@ async function createReminderTool(env: Env, args: Record<string, unknown>, ctx: 
 
   const w = parseWhen(when, now);
   if (!w.ok) {
-    return "clarify" in w ? `clarify: ${w.clarify} — ask the user; do not guess the time.` : `error: ${w.error}`;
+    return "clarify" in w
+      ? `clarify: ${w.clarify} — ask the user; do not guess the time. | title: ${title}`
+      : `error: ${w.error}`;
   }
   const { id, duplicate } = await createReminder(env, {
     ...ctx,
@@ -2350,6 +2563,18 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
 
   if (trimmed === "/personality" || trimmed.startsWith("/personality ")) {
     await handlePersonalityCommand(env, chatId, userId, trimmed.slice("/personality".length));
+    return;
+  }
+
+  // ---------- Proactive controls (ORBIT 5.1 Phase 4) — deterministic ----------
+
+  if (trimmed === "/proactive" || trimmed.startsWith("/proactive ")) {
+    await handleProactiveCommand(env, chatId, userId, trimmed.slice("/proactive".length));
+    return;
+  }
+
+  if (trimmed === "/quiet" || trimmed.startsWith("/quiet ")) {
+    await handleQuietCommand(env, chatId, userId, trimmed.slice("/quiet".length));
     return;
   }
 
@@ -2896,6 +3121,7 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   }
 
   await pushMessage(env.DB, chatId, "user", trimmed);
+  await bumpCounter(env.DB, `turns:${todayIST()}`);
   const history = await loadHistory(env.DB, chatId);
 
   // ORBIT 5.0 Phase 3: read back the voice marker from THIS message (null
@@ -2907,6 +3133,120 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   const toneCtx = classifyContext({ text: trimmed, estop: persona.estop });
   const personaBlock = buildPersonaBlock(persona.config, toneCtx, todayIST());
 
+  // ---------- Dialogue (ORBIT 5.1 Phase 1) ----------
+
+  const now = new Date();
+  const nowMs = now.getTime();
+  let dlg = await loadDialogue(env.DB, chatId);
+
+  // Reply continuity: the first message after a proactive send consumes the
+  // one-shot reference and marks the log row answered, so the grounding
+  // note below is single-use and proactive_log shows what got replies.
+  if (dlg.lastProactive) {
+    await markProactiveReplied(env.DB, chatId);
+    dlg = consumeProactiveRef(dlg, now.toISOString());
+  }
+
+  // Social fast-path (Phase 5): a purely phatic message with nothing
+  // pending gets a deterministic persona reply — zero LLM calls. An active
+  // emergency forces the plain bank; wit never runs during estop.
+  const social = classifySocial(trimmed);
+  if (social && !dlg.pending) {
+    const cfg = persona.estop ? { ...persona.config, humour: "off" as const } : persona.config;
+    const reply = socialReply(social, cfg, todayIST(), istHour(now));
+    await pushMessage(env.DB, chatId, "assistant", reply);
+    await sendText(env, chatId, reply);
+    await bumpCounter(env.DB, `social:${todayIST()}`);
+    await saveDialogue(env.DB, chatId, { ...dlg, updatedAt: now.toISOString() });
+    return;
+  }
+
+  // Deterministic follow-up resolution: dismissals, parser clarifies and
+  // complete-time answers never reach the model (spec Phase 1). Everything
+  // else falls through with a grounding note — the model reasons, this
+  // layer never guesses.
+  const answer = evaluateAnswer(dlg, trimmed, now);
+  if (answer.action === "dismiss") {
+    const reply = answer.reply;
+    await pushMessage(env.DB, chatId, "assistant", reply);
+    await sendText(env, chatId, reply);
+    await saveDialogue(env.DB, chatId, clearPending(dlg, now.toISOString()));
+    return;
+  }
+  if (answer.action === "ask") {
+    const prev = dlg.pending;
+    const next = setPending(
+      dlg,
+      {
+        kind: "reminder_time",
+        title: prev?.kind === "reminder_time" ? prev.title : "",
+        question: answer.question,
+        whenPartial: answer.whenPartial,
+        askCount: answer.askCount,
+        createdAt: prev?.kind === "reminder_time" ? prev.createdAt : now.toISOString(),
+      },
+      dlg.topic ?? "reminder",
+      now.toISOString(),
+    );
+    await pushMessage(env.DB, chatId, "assistant", answer.question);
+    await sendText(env, chatId, answer.question);
+    await saveDialogue(env.DB, chatId, next);
+    return;
+  }
+  if (answer.action === "resume") {
+    // The parser owns this answer completely — create the reminder through
+    // the SAME tool the model uses, so validation and idempotency stay in
+    // one place. Voice still goes through the write gate first: a
+    // low-confidence transcript must confirm before anything is created.
+    const gate = voiceToolGate(voiceMarker?.confidence, "create_reminder");
+    if (!gate.allowed) {
+      const blocked = gate.blockedOutput ?? "Please confirm in text and I'll set it.";
+      await pushMessage(env.DB, chatId, "assistant", blocked);
+      await sendText(env, chatId, blocked);
+      await saveDialogue(env.DB, chatId, { ...dlg, updatedAt: now.toISOString() });
+      return;
+    }
+    const out = await createReminderTool(
+      env,
+      { title: answer.title, when: answer.when },
+      { chatId, userId, source },
+    );
+    let reply: string;
+    let nextDlg: DialogueState;
+    if (out.startsWith("clarify:")) {
+      const q = parseClarifyQuestion(out);
+      reply = q?.question ?? "One detail missing — what time should it fire?";
+      const prev = dlg.pending;
+      nextDlg = setPending(
+        dlg,
+        {
+          kind: "reminder_time",
+          title: q?.title ?? answer.title,
+          question: reply,
+          whenPartial: answer.when,
+          askCount: (prev?.kind === "reminder_time" ? prev.askCount : 0) + 1,
+          createdAt: prev?.kind === "reminder_time" ? prev.createdAt : now.toISOString(),
+        },
+        dlg.topic ?? "reminder",
+        now.toISOString(),
+      );
+    } else {
+      // confirmCreated / already exists / parser error — all plain text.
+      reply = out;
+      nextDlg = clearPending(dlg, now.toISOString());
+    }
+    await pushMessage(env.DB, chatId, "assistant", reply);
+    await sendText(env, chatId, reply);
+    await saveDialogue(env.DB, chatId, nextDlg);
+    return;
+  }
+  if (answer.dropPending) dlg = clearPending(dlg, now.toISOString());
+
+  // Grounding: the pending question's note (if the answer wasn't decidable
+  // here), else proactive-reply continuity + recent tool ops. Appended as a
+  // trailing system message so the model sees it after the history.
+  const groundNote = (answer.action === "llm" && answer.note) || groundingNote(dlg, nowMs);
+
   const messages: unknown[] = [
     { role: "system", content: SYSTEM_PROMPT },
     ...history,
@@ -2915,9 +3255,12 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
       content:
         `Active user id: ${userId}. Source for saves: ${source}. Today: ${todayIST()} (Asia/Kolkata).\n\n${personaBlock}`,
     },
+    ...(groundNote ? [{ role: "system", content: groundNote }] : []),
   ];
 
   let finalText = "";
+  const toolOps: Array<{ name: string; ok: boolean }> = [];
+  let clarifyPending: Pending | null = null;
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       const resp = await callLLM(env, messages, TOOLS);
@@ -3041,6 +3384,26 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
           } catch (e) {
             output = `error: ${e instanceof Error ? e.message : String(e)}`;
           }
+          // ORBIT 5.1: remember what ran this turn — tool results are not in
+          // history, so "did you save that?" has no answer without this.
+          // A create_reminder clarify becomes the pending question, so the
+          // next message resolves deterministically (title carried along).
+          toolOps.push({ name: call.function.name, ok: !/^(error|blocked|unknown tool)/.test(output) });
+          if (output.startsWith("clarify:")) {
+            const q = parseClarifyQuestion(output);
+            if (q) {
+              clarifyPending = q.title
+                ? {
+                    kind: "reminder_time",
+                    title: q.title,
+                    question: q.question,
+                    whenPartial: "",
+                    askCount: 0,
+                    createdAt: now.toISOString(),
+                  }
+                : { kind: "open", question: q.question, createdAt: now.toISOString() };
+            }
+          }
           messages.push(toolResult(call.id, call.function.name, output));
         }
         continue;
@@ -3062,8 +3425,36 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   }
 
   if (!finalText) finalText = "(no response — try rephrasing)";
-  await pushMessage(env.DB, chatId, "assistant", finalText);
-  await sendText(env, chatId, finalText);
+
+  // ORBIT 5.1 Phase 2: the single post-processing layer between model and
+  // Telegram. v5.0 sent finalText raw, so markdown leaked (diagnosis §4).
+  const polished = polishReply(finalText);
+  const safeReply = polished || "(no response — try rephrasing)";
+
+  // Persist what this turn established: tool ops, the pending question the
+  // model opened (replacing any older one), a cleared pending after a
+  // successful create, or a question-shaped reply captured as the next
+  // pending. Existing pending is otherwise kept — its TTL decides.
+  let nextDlg: DialogueState = { ...dlg, updatedAt: now.toISOString() };
+  for (const op of toolOps) nextDlg = recordToolOp(nextDlg, op.name, op.ok, now.toISOString());
+  const reminderCreated = toolOps.some((o) => o.name === "create_reminder" && o.ok);
+  if (clarifyPending) {
+    nextDlg = setPending(
+      nextDlg,
+      clarifyPending,
+      clarifyPending.kind === "reminder_time" ? `reminder: ${clarifyPending.title}` : "conversation",
+      now.toISOString(),
+    );
+  } else if (reminderCreated) {
+    nextDlg = clearPending(nextDlg, now.toISOString());
+  } else {
+    const captured = captureOpenQuestion(safeReply, now.toISOString());
+    if (captured) nextDlg = setPending(nextDlg, captured, "conversation", now.toISOString());
+  }
+  await saveDialogue(env.DB, chatId, nextDlg);
+
+  await pushMessage(env.DB, chatId, "assistant", safeReply);
+  await sendText(env, chatId, safeReply);
 }
 
 // ---------- Voice notes (ORBIT 4.0 Phase 1) ----------
@@ -4980,6 +5371,16 @@ async function runProactive(env: Env, force = false, dry = false): Promise<strin
     if (dry) return `ORBIT check — ${today}\n\n${lines.join("\n")}`;
     await sendText(env, chatId, `ORBIT check — ${today}\n\n${lines.join("\n")}`);
     await finishRun(env.DB, "proactive", today, "sent");
+    // ORBIT 5.1 reply continuity: record what was sent so a reply to this
+    // message grounds on the real trigger instead of guessing the topic.
+    const trigger = `ORBIT check ${today}: ${lines.length} attention items — ${lines.slice(0, 3).join(" | ")}`;
+    await recordProactiveSend(env.DB, chatId, "operational", trigger);
+    const pDlg = await loadDialogue(env.DB, chatId);
+    await saveDialogue(
+      env.DB,
+      chatId,
+      setProactiveRef(pDlg, { category: "operational", trigger, at: new Date().toISOString() }, new Date().toISOString()),
+    );
     return `sent to ${chatId}`;
   } catch (e) {
     if (!dry) await releaseRun(env.DB, "proactive", today);
@@ -4990,6 +5391,86 @@ async function runProactive(env: Env, force = false, dry = false): Promise<strin
 /** Pull "! CONFLICT: …" lines out of a composeDay block. */
 function findConflictsInBlock(dayBlock: string): string[] {
   return dayBlock.split("\n").filter((l) => l.startsWith("! CONFLICT:")).map((l) => l.slice(2));
+}
+
+// ---------- Casual check-ins (ORBIT 5.1 Phase 4) ----------
+//
+// Rides the existing 14:30 UTC (20:00 IST) discovery slot — the free-plan
+// cron cap is 5, so no new trigger. Zero LLM calls: candidates come from
+// real D1 signals (reminders due, commitments due, real message silence),
+// wording is deterministic day-rotated templates, and eligibility (caps,
+// quiet hours, duplicates) is decided in proactive.ts before anything is
+// sent. One check-in per run at most; the proactive_log row + dialogue ref
+// make the reply continue this exact topic.
+
+async function runCasualCheckin(env: Env, force = false, dry = false): Promise<string> {
+  const home = await env.DB.prepare("SELECT value FROM meta WHERE key = 'home_chat'").first<{ value: string }>();
+  if (!home) return "skipped: no home chat yet";
+  const chatId = Number(home.value);
+  const today = todayIST();
+  // dry runs everything except the claim and the send: queries, candidates
+  // and eligibility are exercised for real with no side effects.
+  if (!dry && !(await claimRun(env.DB, "checkin", today, force))) return `skipped: checkin already ran on ${today}`;
+
+  try {
+    const now = new Date();
+    const config = await loadProactiveConfig(env);
+    const persona = await loadPersonaContext(env);
+    const recent = await loadProactiveSendRecords(env.DB, chatId);
+
+    const dayStartMs = Date.parse(`${today}T00:00:00+05:30`);
+    const [remRow, taskRow, userMsgRow] = await Promise.all([
+      env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM reminders WHERE chat_id = ?
+         AND status IN ('pending','delivering') AND due_at >= ? AND due_at < ?`,
+      )
+        .bind(chatId, new Date(dayStartMs).toISOString(), new Date(dayStartMs + 86_400_000).toISOString())
+        .first<{ n: number }>(),
+      env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM records WHERE kind = 'commitment' AND status = 'active' AND due_date = ?`,
+      )
+        .bind(today)
+        .first<{ n: number }>(),
+      env.DB.prepare("SELECT MAX(created_at) AS t FROM messages WHERE chat_id = ? AND role = 'user'")
+        .bind(chatId)
+        .first<{ t: string | null }>(),
+    ]);
+
+    const lastUserMs = userMsgRow?.t ? Date.parse(userMsgRow.t) : 0;
+    const hoursSinceUser = lastUserMs ? (now.getTime() - lastUserMs) / 3_600_000 : 24 * 365;
+
+    const candidates = buildCasualCandidates({
+      remindersToday: remRow?.n ?? 0,
+      tasksDueToday: taskRow?.n ?? 0,
+      hoursSinceUserMessage: hoursSinceUser,
+    });
+
+    for (const candidate of candidates) {
+      const check = checkSend({ category: "casual", trigger: candidate.trigger, now, config, recent });
+      if (!check.ok) {
+        // Structural blocks (switch/quiet/caps/gap) apply to every
+        // candidate — only a duplicate blocks THIS one.
+        if (check.reason !== "duplicate_trigger") return `blocked: ${check.reason}`;
+        continue;
+      }
+      const text = buildCheckinMessage(candidate, persona.config, today, istHour(now));
+      if (!text) continue;
+      if (dry) return `dry: would send ${candidate.id} — ${text}`;
+      await sendText(env, chatId, text);
+      await recordProactiveSend(env.DB, chatId, "casual", candidate.trigger);
+      const dlg = await loadDialogue(env.DB, chatId);
+      await saveDialogue(
+        env.DB,
+        chatId,
+        setProactiveRef(dlg, { category: "casual", trigger: candidate.trigger, at: now.toISOString() }, now.toISOString()),
+      );
+      return `sent to ${chatId}: ${candidate.id}`;
+    }
+    return "quiet: no eligible check-in";
+  } catch (e) {
+    console.error("checkin error", e);
+    return `failed: ${e instanceof Error ? e.message : String(e)}`;
+  }
 }
 
 // Weekly review (Sunday 20:00 IST): deterministic stats + one model call
@@ -5100,6 +5581,19 @@ export default {
         return new Response(`discovery done: ${result}`);
       } catch (e) {
         return new Response(`discovery failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
+      }
+    }
+
+    // Manual casual check-in trigger: /internal/checkin?key=…[&force=1][&dry=1]
+    if (request.method === "GET" && url.pathname === "/internal/checkin") {
+      if (url.searchParams.get("key") !== env.BRIEFING_KEY) {
+        return new Response("forbidden", { status: 403 });
+      }
+      try {
+        const result = await runCasualCheckin(env, url.searchParams.get("force") === "1", url.searchParams.get("dry") === "1");
+        return new Response(`checkin: ${result}`);
+      } catch (e) {
+        return new Response(`checkin failed: ${e instanceof Error ? e.message : String(e)}`, { status: 500 });
       }
     }
 
@@ -5923,6 +6417,9 @@ export default {
       );
     } else if (cron === "30 14 * * *") {
       ctx.waitUntil(runDiscovery(env).then((r) => console.log("discovery:", r)));
+      // ORBIT 5.1: casual check-in rides the same slot (free-plan cron cap
+      // is 5) — separate claim ledger, zero LLM calls, capped by config.
+      ctx.waitUntil(runCasualCheckin(env).then((r) => console.log("checkin:", r)));
     } else if (cron === "30 0 * * *") {
       ctx.waitUntil(runProactive(env).then((r) => console.log("proactive:", r)));
     } else if (cron === "0 14 * * 7") {

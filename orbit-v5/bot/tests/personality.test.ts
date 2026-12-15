@@ -45,6 +45,30 @@ describe("classifyContext", () => {
   it("'fire' as a word inside another word is not an emergency", () => {
     expect(classifyContext({ text: "the firewall update finished" })).toBe("casual");
   });
+
+  // ORBIT 5.1 Phase 3: project and technical contexts (spec calibration
+  // table) — checked after focused so work wording keeps its class.
+  it("project wording classifies as project", () => {
+    expect(classifyContext({ text: "status of the Orbit project?" })).toBe("project");
+    expect(classifyContext({ text: "milestone 2 is done" })).toBe("project");
+    expect(classifyContext({ text: "how is the client phase 1 going" })).toBe("project");
+  });
+
+  it("code-shaped wording classifies as technical", () => {
+    expect(classifyContext({ text: "why does this regex fail" })).toBe("technical");
+    expect(classifyContext({ text: "there is a bug in the parser" })).toBe("technical");
+    expect(classifyContext({ text: "write a sql query for this" })).toBe("technical");
+  });
+
+  it("work keywords still win over project/technical", () => {
+    expect(classifyContext({ text: "plan the project milestones" })).toBe("focused");
+    expect(classifyContext({ text: "fix the bug in the parser" })).toBe("focused");
+  });
+
+  it("generic words do not hijack casual chat", () => {
+    expect(classifyContext({ text: "the update finished, all good" })).toBe("casual");
+    expect(classifyContext({ text: "tell me something interesting" })).toBe("casual");
+  });
 });
 
 describe("effectiveHumour / effectiveSarcasm", () => {
@@ -75,6 +99,23 @@ describe("effectiveHumour / effectiveSarcasm", () => {
   it("low config is not raised by a casual context", () => {
     const low = { ...DEFAULT_PERSONALITY, humour: "low" as const };
     expect(effectiveHumour(low, "casual")).toBe("low");
+  });
+
+  // ORBIT 5.1 Phase 3 calibration table: casual=high(config), project=medium,
+  // technical=low, task(focused)=low, emergency=none.
+  it("project caps humour at medium, technical at low", () => {
+    expect(effectiveHumour(high, "project")).toBe("medium");
+    expect(effectiveHumour(high, "technical")).toBe("low");
+    expect(effectiveSarcasm(high, "project")).toBe("light");
+    expect(effectiveSarcasm(high, "technical")).toBe("light");
+  });
+
+  it("the caps only ever clamp down, never up", () => {
+    const low = { ...DEFAULT_PERSONALITY, humour: "low" as const };
+    expect(effectiveHumour(low, "project")).toBe("low");
+    const off = { ...DEFAULT_PERSONALITY, humour: "off" as const };
+    expect(effectiveHumour(off, "project")).toBe("off");
+    expect(effectiveHumour(off, "technical")).toBe("off");
   });
 });
 
@@ -250,6 +291,28 @@ describe("buildPersonaBlock", () => {
     const block = buildPersonaBlock({ ...DEFAULT_PERSONALITY, humour: "high" }, "emergency", day);
     expect(block).not.toContain("humour: high");
     expect(block).not.toContain("humour: medium");
+  });
+
+  // ORBIT 5.1 Phase 2/3: naturalness, repair and calibration guidance.
+  it("carries the robotic-phrase bans and continuity rules", () => {
+    const block = buildPersonaBlock(DEFAULT_PERSONALITY, "casual", day);
+    expect(block).toContain("Certainly!");
+    expect(block).toContain("Anything else");
+    expect(block).toContain("mid-conversation greetings");
+    expect(block).toContain("successfully");
+    expect(block).toContain("Plain text for Telegram");
+  });
+
+  it("carries conversational repair and the no-action rule", () => {
+    const block = buildPersonaBlock(DEFAULT_PERSONALITY, "casual", day);
+    expect(block).toContain("never defend the mistake");
+    expect(block).toContain("Never ask again for information");
+    expect(block).toContain("A reaction can just be a reaction");
+  });
+
+  it("describes the project and technical contexts", () => {
+    expect(buildPersonaBlock(DEFAULT_PERSONALITY, "project", day)).toContain("Context: project update");
+    expect(buildPersonaBlock(DEFAULT_PERSONALITY, "technical", day)).toContain("Context: technical question");
   });
 });
 

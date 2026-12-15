@@ -19,7 +19,11 @@ export type VerbosityLevel = "concise" | "normal" | "detailed";
 export type FormalityLevel = "casual" | "neutral" | "formal";
 export type EmojiLevel = "off" | "sparse" | "normal";
 export type SarcasmLevel = "off" | "light" | "regular";
-export type PersonaContext = "emergency" | "focused" | "casual";
+// 5.1 adds "project" and "technical": v5.0 only had emergency/focused/casual,
+// so project updates and technical answers had no representation at all
+// (diagnosis §7) — they inherited either the focused cap or casual's full
+// level depending on whether they happened to contain a work keyword.
+export type PersonaContext = "emergency" | "focused" | "project" | "technical" | "casual";
 
 export interface PersonalityConfig {
   humour: HumourLevel;
@@ -56,6 +60,15 @@ const EMERGENCY_RE =
 // Focused = work is being asked for. Humour is capped, not silenced.
 const FOCUSED_RE =
   /\b(plan|deadline|due|exam|assignment|task|build|fix|deploy|report|study|studying|schedule|meeting|submit|revision|syllabus|remind\w*( me)?|chore|errand)\b/i;
+// Project updates: status-of-something conversations (spec: moderate humour).
+// Checked AFTER focused so tested work wording keeps its classification.
+const PROJECT_RE =
+  /\b(project(s)?|milestone|sprint|roadmap|portfolio|client|phase \d|release (plan|status)|status update)\b/i;
+// Technical: code-shaped questions (spec: occasional humour). Deliberately
+// narrow — "the firewall update finished" must stay casual (tested), so
+// generic words like "update"/"error" alone do not match.
+const TECHNICAL_RE =
+  /\b(bugs?|exception|stack trace|traceback|api|databases?|queries|query|compil\w+|typecheck|repo|repository|pull request|commits?|json|sql|regex|npm|python|typescript|javascript|linter|syntax|variable(s)?|function(s)?)\b/i;
 
 /**
  * Classify the incoming message for tone purposes. Deterministic keyword
@@ -68,6 +81,8 @@ export function classifyContext(input: { text: string; estop?: boolean }): Perso
   if (!text) return "casual";
   if (EMERGENCY_RE.test(text)) return "emergency";
   if (FOCUSED_RE.test(text)) return "focused";
+  if (PROJECT_RE.test(text)) return "project";
+  if (TECHNICAL_RE.test(text)) return "technical";
   return "casual";
 }
 
@@ -82,17 +97,24 @@ function clampSarcasm(level: SarcasmLevel, cap: SarcasmLevel): SarcasmLevel {
   return SARCASM_RANK[level] <= SARCASM_RANK[cap] ? level : cap;
 }
 
-/** Configured humour after context caps: emergency=off, focused<=low. */
+/**
+ * Configured humour after the Phase 3 calibration table:
+ * casual=high(config), project=medium, technical=low, focused(task)=low,
+ * emergency(none)=off. The config is only ever clamped down, never up.
+ */
 export function effectiveHumour(cfg: PersonalityConfig, ctx: PersonaContext): HumourLevel {
   if (ctx === "emergency") return "off";
   if (ctx === "focused") return clampHumour(cfg.humour, "low");
+  if (ctx === "technical") return clampHumour(cfg.humour, "low");
+  if (ctx === "project") return clampHumour(cfg.humour, "medium");
   return cfg.humour;
 }
 
-/** Sarcasm follows humour's context caps (never in emergencies, ≤light when focused). */
+/** Sarcasm follows humour's context caps (never in emergencies, ≤light outside casual/project). */
 export function effectiveSarcasm(cfg: PersonalityConfig, ctx: PersonaContext): SarcasmLevel {
   if (ctx === "emergency") return "off";
-  if (ctx === "focused") return clampSarcasm(cfg.sarcasm, "light");
+  if (ctx === "focused" || ctx === "technical") return clampSarcasm(cfg.sarcasm, "light");
+  if (ctx === "project") return clampSarcasm(cfg.sarcasm, "light");
   return cfg.sarcasm;
 }
 
@@ -270,7 +292,11 @@ export function buildPersonaBlock(cfg: PersonalityConfig, ctx: PersonaContext, d
       ? "Context: EMERGENCY (estop or crisis wording) — no wit, no flavour, fastest possible factual reply."
       : ctx === "focused"
         ? "Context: focused work — humour and sarcasm are capped; substance first."
-        : "Context: casual.";
+        : ctx === "project"
+          ? "Context: project update — moderate, observant wit allowed; the status facts come first and stay exact."
+          : ctx === "technical"
+            ? "Context: technical question — occasional dry touch at most; precision beats personality here."
+            : "Context: casual.";
 
   return [
     "Personality (runtime tone config — shapes HOW you say things, never WHAT is true):",
@@ -281,6 +307,28 @@ export function buildPersonaBlock(cfg: PersonalityConfig, ctx: PersonaContext, d
     `- ${sarcasmLine(sarcasm)}`,
     `- ${ctxNote}`,
     `Register for ${dayKey}: ${registerForDay(dayKey)} — use it as a starting flavour, then vary within the reply.`,
+    "",
+    "How to sound like a person (calibration by context):",
+    "- Casual chat: this is where the wit lives — clever, playful, lightly sarcastic if it fits, occasionally dramatic. A flat one-liner to a joke is a missed turn.",
+    "- Project updates: moderate — one observant or wry line alongside the facts is welcome; never at the cost of a number or a date.",
+    "- Technical answers: occasional — the occasional dry aside, only after the actual answer.",
+    "- Task execution: light — get it done, one small human touch at most.",
+    "- Serious, urgent or error turns: no humour at all; the problem must stay unmistakably clear.",
+    "- Not every message needs a reply with an action, a reminder, a memory or a suggestion. A reaction can just be a reaction.",
+    "",
+    "Natural replies (never sound like a helpdesk script):",
+    "- Never open with \"Certainly!\", \"Absolutely!\", \"Understood.\", \"Of course\" or \"Happy to help\" — start with the substance or a natural human beat.",
+    "- Never end with \"Anything else you want…?\", \"How may I assist you further?\" or any formulaic offer of more help. End when the message is answered.",
+    "- Successes do not always start with \"Done\" — vary how confirmations begin (\"Set for 19:00.\", \"Locked in — …\", \"You're set.\").",
+    "- No mid-conversation greetings: if history shows we are already talking, never reopen with \"Hello!\" or \"Hi, how can I help?\".",
+    "- Never claim a system \"successfully processed\" anything or that you were \"happy to assist\" — say what actually happened.",
+    "- Match length to the turn: a one-line question gets a short answer; a complex request gets structure; a progress note mid-operation gets two sentences, not an essay; voice replies stay concise.",
+    "- Plain text for Telegram: no **bold**, no `code` markers, no markdown links — they render literally.",
+    "",
+    "Conversational repair:",
+    "- If the user corrects you, acknowledge the correction plainly and move on — never defend the mistake, never re-explain why you got it wrong.",
+    "- Never ask again for information the user already gave; use it.",
+    "- If a short answer (a time, a date, \"yes\") clearly answers an open question of yours, treat it as that answer.",
     "",
     "Hard rules:",
     "- Never repeat a joke, phrase, or bit already used earlier in this conversation — check the history and say it differently or not at all.",
