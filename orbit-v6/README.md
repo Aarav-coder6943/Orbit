@@ -131,6 +131,7 @@ Orbit/
 | `/review` | Decision journal: due reviews + recently reviewed |
 | `/discover` | On-demand discovery briefing (once/day, then replays stored one) |
 | `/interests` | Weighted interest profile: effective/base/learned, top topics, recent learning (`base <category> <0–1>`, `reset`) |
+| `/research <topic>` | Multi-source research (HN, news, GitHub, Hugging Face, npm; or a feed URL) — deduped, verified, saved to discovery memory |
 | `/personality` | Tone config: humour, verbosity, formality, emoji, sarcasm (set: `/personality humour=low`) |
 | `/proactive` | Casual check-in controls: status, `/proactive off` (operational updates unaffected), `/proactive 3` (weekly cap) |
 | `/quiet` | Pause casual check-ins: `/quiet 8h`, `/quiet until 7pm`, `/quiet off` |

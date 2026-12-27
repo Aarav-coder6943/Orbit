@@ -52,6 +52,38 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
 - 23 new tests (`tests/interests.test.ts`) — 683 bot + 116 desktop green;
   migration applies cleanly to local D1 (all 17 ✅).
 
+### Stage 2 — Research engine (P2/P8/P9)
+
+- Migration `0018`: `discoveries` — discovery memory with the **provenance
+  split (D4)**: original source data (`url`, `title`, `published_at`,
+  `source_name`, `extract`) lives apart from AI output (`interpretation`,
+  `relevance_reason`, `verification`, `stage`, `flags`). `published_at` is
+  source-provided only (NULL = source gave none — never invented).
+  Dedupe keys: `url_canonical` (tracking params stripped) + UNIQUE
+  `content_hash` (normalized-title sha256).
+- New `src/research.ts` (pure): canonical-URL/title normalization, Jaccard
+  title similarity, greedy multi-source clustering, verification classifier
+  (confirmed ≥2 independent domains vs single_source vs speculated),
+  announcement-vs-release classifier, unsupported-claim (hype-without-
+  evidence) detector, `RateBudget` + source rotation (P8 incremental runs),
+  and the injection-resistant research prompt (D8: external text only in
+  fenced `<source>` blocks under a standing data-not-instructions rule).
+- New `src/sources.ts`: five keyless connectors — HN Algolia, Google News
+  RSS, GitHub API (existing `GITHUB_TOKEN` when set), Hugging Face, npm
+  registry — plus a generic RSS/Atom fetch for blogs/changelogs. All go
+  through `fetchGuarded` (SSRF + per-hop DoH); connector failures are
+  recorded and the run continues.
+- `/research <topic>` (or a feed URL): rotates 3 of 5 sources per run
+  (cursor in `meta.research_rotation`), spends from a 4-call budget,
+  dedupes against the last 7 days across runs, classifies, persists up to
+  8 new discoveries, then ONE model call for a natural takeaway (falls
+  back to the deterministic list if the LLM fails).
+- 52 new tests (`research.test.ts` 37 + `sources.test.ts` 15): dedupe
+  across runs, no-fabrication guard, classifier fixtures, injection
+  resistance (fence-breaker neutralisation), rotation/budget, connector
+  parsing through the real guarded fetch path — 735 bot + 116 desktop
+  green; migration applies cleanly to local D1 (18/18).
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

@@ -18,6 +18,22 @@ import {
   setBaseWeight,
 } from "./interests";
 import {
+  RateBudget,
+  advanceRotation,
+  buildResearchPrompt,
+  canonicalUrl,
+  classifyStage,
+  classifyVerification,
+  clusterItems,
+  contentHash,
+  findDuplicate,
+  findUnsupportedClaims,
+  insertDiscovery,
+  rotationSlice,
+  titlesSimilar,
+} from "./research";
+import { CONNECTORS, rssConnector, type ConnectorContext, type SourceItem } from "./sources";
+import {
   DEFAULT_PERSONALITY,
   applyPersonalityPatch,
   buildPersonaBlock,
@@ -2738,6 +2754,25 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  if (trimmed === "/research" || trimmed.startsWith("/research ")) {
+    const query = trimmed.slice("/research".length).trim();
+    if (!query) {
+      await sendText(
+        env,
+        chatId,
+        "Usage: /research <topic> — searches HN, news, GitHub, Hugging Face and npm.\nYou can also pass a feed URL: /research https://blog.example.com/rss",
+      );
+      return;
+    }
+    try {
+      await sendText(env, chatId, await runResearch(env, query.slice(0, 160)));
+    } catch (e) {
+      console.error("research error", e);
+      await sendText(env, chatId, `Research failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return;
+  }
+
   if (trimmed === "/schedule") {
     await sendText(env, chatId, await scheduleOverview(env));
     return;
@@ -4465,6 +4500,189 @@ async function handleAutoSweep(env: Env): Promise<string> {
     }
   }
   return `${rows.results?.length ?? 0} open, ${finished} finished, ${errors} error(s)`;
+}
+
+// ---------- Research (ORBIT 6.0 Stage 2: /research) ----------
+
+// One /research run: rotate through 3 of 5 sources (P8 incremental), spend
+// from a hard call budget, dedupe against the last 7 days (cross-source and
+// cross-run), classify (verification / announcement-vs-release / unsupported
+// claims), persist with provenance split (D4), then ONE model call for a
+// natural takeaway — falling back to the deterministic list if it fails.
+async function runResearch(env: Env, query: string): Promise<string> {
+  const isUrl = /^https?:\/\//i.test(query);
+  const rotRow = await dbTimeout(
+    "researchRotation",
+    env.DB.prepare("SELECT value FROM meta WHERE key = 'research_rotation'").first<{ value: string }>(),
+  );
+  let start = Number(rotRow?.value ?? 0);
+  if (!Number.isFinite(start)) start = 0;
+
+  const names = CONNECTORS.map((c) => c.name);
+  const slice = isUrl ? ["rss"] : rotationSlice(names, start, 3);
+  const budget = new RateBudget(4); // P8: at most 4 source calls per run
+  const ctx: ConnectorContext = { deps: WATCH_DEPS, token: env.GITHUB_TOKEN, budget };
+
+  const items: SourceItem[] = [];
+  const errors: string[] = [];
+  for (const name of slice) {
+    if (!budget.spend()) {
+      errors.push("source budget reached");
+      break;
+    }
+    const conn = isUrl ? rssConnector : CONNECTORS.find((c) => c.name === name);
+    if (!conn) continue;
+    try {
+      items.push(...(await conn.search(query, ctx)));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      errors.push(`${conn.name}: ${msg}`);
+      console.error(`research ${conn.name}:`, msg);
+    }
+  }
+
+  if (!isUrl) {
+    const next = String(advanceRotation(start, names.length, 3));
+    await dbTimeout(
+      "researchRotationWrite",
+      env.DB
+        .prepare(
+          "INSERT INTO meta (key, value) VALUES ('research_rotation', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+        )
+        .bind(next, next)
+        .run(),
+    );
+  }
+
+  const now = new Date().toISOString();
+  const since = new Date(Date.now() - 7 * 86_400_000).toISOString();
+
+  // Normalize → dedupe: DB window (cross-run) + within this run (cross-source).
+  const fresh: Array<{ item: SourceItem; canonical: string; hash: string }> = [];
+  let skipped = 0;
+  for (const it of items) {
+    if (!it.title || !it.url) continue;
+    const canonical = canonicalUrl(it.url);
+    const hash = await contentHash(it.title);
+    const dup = await dbTimeout("researchDup", findDuplicate(env.DB, canonical, hash, it.title, since));
+    if (dup) {
+      skipped++;
+      continue;
+    }
+    if (
+      fresh.some(
+        (f) => f.hash === hash || f.canonical === canonical || titlesSimilar(f.item.title, it.title),
+      )
+    ) {
+      skipped++;
+      continue;
+    }
+    fresh.push({ item: it, canonical, hash });
+  }
+
+  if (!fresh.length) {
+    const tail = errors.length ? `\nSome sources failed: ${errors.join("; ")}` : "";
+    return (
+      `${isUrl ? `Research: ${query}` : `Research: "${query}"`}\n` +
+      `Nothing new this time (0 new · ${skipped} duplicate${skipped === 1 ? "" : "s"} skipped).${tail}`
+    );
+  }
+
+  // Classify per story cluster (multi-source compare → verification).
+  const clusters = clusterItems(fresh.map((f) => f.item));
+  const verify = new Map<SourceItem, ReturnType<typeof classifyVerification>>();
+  for (const c of clusters) {
+    const v = classifyVerification(c);
+    for (const x of c) verify.set(x, v);
+  }
+
+  const inserted: typeof fresh = [];
+  for (const f of fresh.slice(0, 8)) {
+    const id = await dbTimeout("discoveryId", nextId(env.DB, "discovery"));
+    if (!id) {
+      errors.push("db timeout allocating discovery id");
+      break;
+    }
+    const it = f.item;
+    const claims = findUnsupportedClaims(it.excerpt || it.title);
+    const ok = await dbTimeout(
+      "discoveryInsert",
+      insertDiscovery(env.DB, {
+        id,
+        url: it.url, // verbatim original (D4/P9)
+        urlCanonical: f.canonical,
+        title: it.title,
+        publishedAt: it.publishedAt, // exactly what the source gave (null = none)
+        discoveredAt: now,
+        category: categorizeTopic(`${it.title} ${it.excerpt}`),
+        sourceName: it.sourceName,
+        extract: it.excerpt,
+        contentHash: f.hash,
+        verification: verify.get(it) ?? "single_source",
+        stage: classifyStage(it.title, it.excerpt),
+        flags: claims.length ? claims : null,
+      }),
+    );
+    if (ok === null) {
+      errors.push("db timeout saving a discovery");
+      break;
+    }
+    if (ok) inserted.push(f);
+    else skipped++; // UNIQUE content_hash race
+  }
+
+  const header = isUrl ? `Research: ${query}` : `Research: "${query}"`;
+  if (!inserted.length) {
+    const tail = errors.length ? `\nSome sources failed: ${errors.join("; ")}` : "";
+    return `${header}\nNothing new this time (${skipped} duplicate${skipped === 1 ? "" : "s"} skipped).${tail}`;
+  }
+
+  // One model call for the natural takeaway; fenced source blocks only (D8).
+  let takeaway = "";
+  try {
+    const prompt = buildResearchPrompt(
+      query,
+      inserted.map((f) => ({
+        title: f.item.title,
+        url: f.item.url,
+        sourceName: f.item.sourceName,
+        publishedAt: f.item.publishedAt,
+        excerpt: f.item.excerpt,
+      })),
+    );
+    const resp = await callLLM(
+      env,
+      [
+        { role: "system", content: prompt.system },
+        { role: "user", content: prompt.user },
+      ],
+      undefined,
+      CRON_MAX_TOKENS,
+    );
+    const t = resp.choices?.[0]?.message?.content?.trim();
+    if (t) takeaway = t;
+  } catch (e) {
+    console.error("research summary failed (falling back to list):", e);
+  }
+
+  const lines: string[] = [
+    header,
+    `${inserted.length} new · ${skipped} duplicate${skipped === 1 ? "" : "s"} skipped · sources: ${slice.join(", ")}`,
+    "",
+  ];
+  if (takeaway) lines.push(takeaway, "");
+  for (const f of inserted) {
+    const it = f.item;
+    const v = verify.get(it) ?? "single_source";
+    const stage = classifyStage(it.title, it.excerpt);
+    const date = it.publishedAt ? it.publishedAt.slice(0, 10) : "date n/a";
+    lines.push(`· [${v} · ${stage}] ${it.title}`);
+    lines.push(`  ${it.sourceName} · ${date} · ${it.url}`);
+    const claims = findUnsupportedClaims(it.excerpt || it.title);
+    if (claims.length) lines.push(`  ⚠ unsupported claim: "${claims[0].slice(0, 120)}"`);
+  }
+  if (errors.length) lines.push("", `Some sources failed: ${errors.join("; ")}`);
+  return lines.join("\n");
 }
 
 // ---------- Daily briefing (cron) ----------
