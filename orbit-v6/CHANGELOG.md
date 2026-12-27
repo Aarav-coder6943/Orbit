@@ -31,6 +31,27 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
 - New modules: `src/cronruns.ts` (ledger), `src/llmBudget.ts` (budget policy);
   18 new tests (`tests/stage0.test.ts`) — 660 bot + 116 desktop green.
 
+### Stage 1 — Interest intelligence (P1)
+
+- Migration `0017`: `interest_profile` (7 fixed categories, `base_weight`
+  user-owned + `learned_delta` feedback-driven, both shown separately) and
+  append-only `interest_events` (`save/explore/reject/ignore/log`).
+  Seeded: AI/ML 0.95, Software Engineering 0.90, Hardware 0.65,
+  Creative Tech 0.60, Entrepreneurship 0.55, Education 0.50, General 0.35.
+- New `src/interests.ts` (pure): effective-weight math with clamping,
+  fuzzy 7-category validation (garbage rejected, never guessed),
+  deterministic topic→category classifier, `/interests` formatter, and the
+  persistence helpers. **Only `/interests base` writes base_weight** —
+  learning paths physically cannot rewrite the original profile (tested).
+- `/interests` now shows the profile (effective = base + learned, sorted),
+  top topics and recent learning; edits via `/interests base <category>
+  <0–1>` and `/interests reset` (deltas only, base untouched).
+- `log_interest` tool: optional `category` enum; uncategorized topics are
+  classified deterministically and recorded as `log` events (delta 0 —
+  tallies never move weights). Legacy `interests` topic tally unchanged.
+- 23 new tests (`tests/interests.test.ts`) — 683 bot + 116 desktop green;
+  migration applies cleanly to local D1 (all 17 ✅).
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

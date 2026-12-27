@@ -5,6 +5,19 @@ import { todayIST, addDays } from "./time";
 import { claimRun, failRun, finishRun } from "./cronruns";
 import { CHAT_MAX_TOKENS, CRON_MAX_TOKENS, nextTokenBudget } from "./llmBudget";
 import {
+  INTEREST_CATEGORIES,
+  INTEREST_LABELS,
+  applyFeedback,
+  categorizeTopic,
+  formatInterestProfile,
+  loadProfile,
+  loadRecentEvents,
+  normalizeCategory,
+  parseWeight,
+  resetLearnedDeltas,
+  setBaseWeight,
+} from "./interests";
+import {
   DEFAULT_PERSONALITY,
   applyPersonalityPatch,
   buildPersonaBlock,
@@ -503,6 +516,11 @@ const TOOLS = [
         type: "object",
         properties: {
           topic: { type: "string", description: "Short topic label, e.g. 'local LLMs' or 'AI agents'" },
+          category: {
+            type: "string",
+            enum: [...INTEREST_CATEGORIES],
+            description: "Interest category (optional) — omit and ORBIT categorizes the topic itself",
+          },
         },
         required: ["topic"],
       },
@@ -2661,15 +2679,62 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
-  if (trimmed === "/interests") {
-    const rows = await env.DB
-      .prepare("SELECT topic, count, last_seen FROM interests ORDER BY count DESC, last_seen DESC LIMIT 20")
-      .all<{ topic: string; count: number; last_seen: string }>();
-    const list = rows.results ?? [];
-    const md = list.length
-      ? list.map((r) => `${r.topic} — asked ${r.count}× (last ${r.last_seen.slice(0, 10)})`).join("\n")
-      : "(no interests tracked yet — ask me to research something)";
-    await sendText(env, chatId, `Tracked interests:\n\n${md}`);
+  if (trimmed === "/interests" || trimmed.startsWith("/interests ")) {
+    // ORBIT 6.0 Stage 1: profile view + explicit edits. Learning never
+    // touches base_weight — only this command does (D3).
+    const rest = trimmed.slice("/interests".length).trim();
+    if (rest.startsWith("base ")) {
+      const parts = rest.slice(5).trim().split(/\s+/);
+      const cat = normalizeCategory(parts[0] ?? "");
+      const w = parseWeight(parts[1] ?? "");
+      if (!cat || w === null) {
+        await sendText(
+          env,
+          chatId,
+          "Usage: /interests base <category> <0–1>\ne.g. /interests base hardware 0.8\nCategories: ai-ml, software-engineering, entrepreneurship, hardware, creative-tech, education, general",
+        );
+        return;
+      }
+      const now = new Date().toISOString();
+      await dbTimeout("interestsBase", setBaseWeight(env.DB, cat, w, now));
+      await sendText(
+        env,
+        chatId,
+        `${INTEREST_LABELS[cat]} base weight set to ${w.toFixed(2)}. Learned deltas untouched.`,
+      );
+      return;
+    }
+    if (rest === "reset") {
+      const now = new Date().toISOString();
+      const n = await dbTimeout("interestsReset", resetLearnedDeltas(env.DB, now));
+      await sendText(
+        env,
+        chatId,
+        n && n > 0
+          ? `Learned deltas reset (${n} changed). Base weights unchanged.`
+          : "Nothing to reset — no learned deltas yet.",
+      );
+      return;
+    }
+    if (rest) {
+      await sendText(env, chatId, "Usage: /interests · /interests base <category> <0–1> · /interests reset");
+      return;
+    }
+    const [profile, topicsRes, events] = await Promise.all([
+      dbTimeout("interestsProfile", loadProfile(env.DB)),
+      dbTimeout(
+        "interestsTopics",
+        env.DB
+          .prepare("SELECT topic, count FROM interests ORDER BY count DESC, last_seen DESC LIMIT 8")
+          .all<{ topic: string; count: number }>(),
+      ),
+      dbTimeout("interestsEvents", loadRecentEvents(env.DB, 5)),
+    ]);
+    await sendText(
+      env,
+      chatId,
+      formatInterestProfile(profile ?? [], topicsRes?.results ?? [], events ?? []),
+    );
     return;
   }
 
@@ -3373,7 +3438,24 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
                   )
                   .bind(topic, new Date().toISOString())
                   .run();
-                output = `interest tallied: ${topic}`;
+                // ORBIT 6.0 Stage 1: categorize and record a profile event.
+                // 'log' carries delta 0 (a tally is not feedback), so this
+                // never moves weights — but it does feed the event history
+                // that /interests shows and Stage 5 builds on.
+                const cat =
+                  normalizeCategory(String(args.category ?? "")) ?? categorizeTopic(topic);
+                const row = await dbTimeout(
+                  "interestProfileDelta",
+                  env.DB
+                    .prepare("SELECT learned_delta FROM interest_profile WHERE category = ?")
+                    .bind(cat)
+                    .first<{ learned_delta: number }>(),
+                );
+                await dbTimeout(
+                  "interestLogEvent",
+                  applyFeedback(env.DB, cat, "log", topic, new Date().toISOString(), row?.learned_delta ?? 0),
+                );
+                output = `interest tallied: ${topic} (${cat})`;
               }
             } else if (call.function.name === "fetch_url") {
               output = await fetchUrlText(String(args.url ?? ""));
