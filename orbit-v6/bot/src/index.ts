@@ -34,6 +34,16 @@ import {
 } from "./research";
 import { CONNECTORS, rssConnector, type ConnectorContext, type SourceItem } from "./sources";
 import {
+  DEFAULT_PROFILE,
+  addHardware,
+  formatProfile,
+  parseProfile,
+  removeHardware,
+  removeProject,
+  upsertProject,
+  type Profile,
+} from "./relevance";
+import {
   buildEvidence,
   buildEvidencePrompt,
   collectContributorCount,
@@ -2810,6 +2820,89 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  if (trimmed === "/profile" || trimmed.startsWith("/profile ")) {
+    // ORBIT 6.0 Stage 4: the relevance profile (projects + hardware) that
+    // the scorer reads. Seeded from spec; every edit is explicit.
+    const rest = trimmed.slice("/profile".length).trim();
+    const profile = await loadRelevanceProfile(env);
+    const usage =
+      "Usage: /profile\n/profile project <name> | <description>\n/profile project remove <name>\n/profile hw <line> · /profile hw remove <n>\n/profile reset";
+
+    if (!rest) {
+      await sendText(env, chatId, formatProfile(profile));
+      return;
+    }
+
+    const save = async (next: Profile, msg: string): Promise<void> => {
+      await saveRelevanceProfile(env, next);
+      await sendText(env, chatId, msg);
+    };
+
+    if (rest === "reset") {
+      await save(DEFAULT_PROFILE, "Profile reset to the default projects and hardware.");
+      return;
+    }
+
+    if (rest.startsWith("project ")) {
+      const args = rest.slice(8).trim();
+      if (args.startsWith("remove ")) {
+        const name = args.slice(7).trim();
+        if (!name) {
+          await sendText(env, chatId, usage);
+          return;
+        }
+        const next = removeProject(profile, name);
+        if (next.projects.length === profile.projects.length) {
+          await sendText(env, chatId, `No project named "${name}".`);
+          return;
+        }
+        await save(next, `Removed project "${name}".`);
+        return;
+      }
+      const parts = args.split("|");
+      const name = parts[0]?.trim() ?? "";
+      const desc = parts[1]?.trim() ?? "";
+      if (!name || !desc) {
+        await sendText(env, chatId, "Usage: /profile project <name> | <description>");
+        return;
+      }
+      await save(upsertProject(profile, name, desc), `Saved project "${name}".`);
+      return;
+    }
+
+    if (rest.startsWith("hw ")) {
+      const args = rest.slice(3).trim();
+      if (args.startsWith("remove ")) {
+        const n = Number(args.slice(7).trim());
+        if (!Number.isInteger(n) || n < 1) {
+          await sendText(env, chatId, "Usage: /profile hw remove <n> (number from /profile)");
+          return;
+        }
+        const next = removeHardware(profile, n);
+        if (next.hardware.length === profile.hardware.length) {
+          await sendText(env, chatId, `No hardware line #${n}.`);
+          return;
+        }
+        await save(next, "Hardware updated.");
+        return;
+      }
+      if (!args) {
+        await sendText(env, chatId, "Usage: /profile hw <line>, e.g. /profile hw 32GB RAM");
+        return;
+      }
+      const next = addHardware(profile, args);
+      if (next === profile) {
+        await sendText(env, chatId, "That hardware line is already listed.");
+        return;
+      }
+      await save(next, `Added hardware: ${args}`);
+      return;
+    }
+
+    await sendText(env, chatId, usage);
+    return;
+  }
+
   if (trimmed === "/schedule") {
     await sendText(env, chatId, await scheduleOverview(env));
     return;
@@ -4537,6 +4630,36 @@ async function handleAutoSweep(env: Env): Promise<string> {
     }
   }
   return `${rows.results?.length ?? 0} open, ${finished} finished, ${errors} error(s)`;
+}
+
+// ---------- Relevance profile (ORBIT 6.0 Stage 4: /profile) ----------
+
+// Meta-stored (no migration): absent row or unparseable JSON → the seeded
+// spec default. User edits overwrite; /profile reset restores the seed.
+async function loadRelevanceProfile(env: Env): Promise<Profile> {
+  const row = await dbTimeout(
+    "profileRead",
+    env.DB.prepare("SELECT value FROM meta WHERE key = 'relevance_profile'").first<{ value: string }>(),
+  );
+  if (!row) return DEFAULT_PROFILE;
+  try {
+    return parseProfile(JSON.parse(row.value)) ?? DEFAULT_PROFILE;
+  } catch {
+    return DEFAULT_PROFILE;
+  }
+}
+
+async function saveRelevanceProfile(env: Env, p: Profile): Promise<void> {
+  const json = JSON.stringify(p);
+  await dbTimeout(
+    "profileWrite",
+    env.DB
+      .prepare(
+        "INSERT INTO meta (key, value) VALUES ('relevance_profile', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+      )
+      .bind(json, json)
+      .run(),
+  );
 }
 
 // ---------- Research (ORBIT 6.0 Stage 2: /research) ----------

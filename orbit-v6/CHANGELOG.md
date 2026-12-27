@@ -113,6 +113,35 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   resistant extraction prompt, robust JSON parsing (garbage → unknown) —
   **765 bot + 116 desktop green**, tsc clean.
 
+### Stage 4 — Relevance engine (P4/D5)
+
+- New `src/relevance.ts` — deterministic pure scorer over a structured
+  project + hardware profile:
+  - **Seeded from spec §1.3**: 9 projects (ORBIT, FEEDGUARD, AI tutor,
+    Scope smart glove, Raspberry Pi, video editing tool, idea capture
+    system, Etsy shop, Gumroad side) + 4 hardware lines (Windows laptop
+    Intel Core 7 240H, RTX 4050 6GB, 16GB RAM, Raspberry Pi 5). Stored in
+    `meta` (no migration), validated on read (corrupt → default).
+  - **Four dimensions** with fixed weights (interest 0.35 / project 0.3 /
+    hardware 0.2 / openness 0.15): Stage 1 effective interest weight;
+    stem-aware project token overlap (name-only or name+desc ≥ 0.5);
+    stated-requirement hardware matching (32GB RAM → "above your 16GB",
+    Mac-only → fail, Linux-only → fits Pi 5, browser → fits laptop, none
+    → neutral + honest note); tri-state openness (yes/no/**unknown**
+    unless text or license says so).
+  - **Drop-when-no-fit (D5)**: no project match or total < 0.4 → the item
+    is dropped, never shown — no generic recommendations by construction.
+  - **7-part composer**: what · why · open-source · free · hardware-fit ·
+    which-project · try-now — `composeRecommendations` filters first, so a
+    dropped item can never render.
+- `/profile` command: view, `project <name> | <desc>` upsert, `project
+  remove`, `hw <line>` add (deduped), `hw remove <n>` (1-based),
+  `reset` — all writes via `dbTimeout`.
+- 33 new tests (`tests/relevance.test.ts`): spec seed contents, profile
+  parse/edit immutability, per-dimension fixtures (RAM/VRAM/Mac/Linux/
+  browser), tri-state honesty, drop rules, 7-part format, generic-item
+  filtering — **798 bot + 116 desktop green**, tsc clean.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

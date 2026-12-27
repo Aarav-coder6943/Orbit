@@ -133,6 +133,7 @@ Orbit/
 | `/interests` | Weighted interest profile: effective/base/learned, top topics, recent learning (`base <category> <0–1>`, `reset`) |
 | `/research <topic>` | Multi-source research (HN, news, GitHub, Hugging Face, npm; or a feed URL) — deduped, verified, saved to discovery memory |
 | `/radar [topic]` | Open-source radar: new projects, releases, discussions, models, packages with structured evidence (license/updates/contributors/docs/hardware/pricing/limitations — unknown stays "unknown"); recency + relevance ordered, never star-ranked |
+| `/profile` | Relevance profile: projects + hardware the scorer matches against (`project <name> \| <desc>`, `hw <line>`, `reset`) |
 | `/personality` | Tone config: humour, verbosity, formality, emoji, sarcasm (set: `/personality humour=low`) |
 | `/proactive` | Casual check-in controls: status, `/proactive off` (operational updates unaffected), `/proactive 3` (weekly cap) |
 | `/quiet` | Pause casual check-ins: `/quiet 8h`, `/quiet until 7pm`, `/quiet off` |
