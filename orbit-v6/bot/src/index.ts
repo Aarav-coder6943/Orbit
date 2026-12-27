@@ -34,6 +34,17 @@ import {
 } from "./research";
 import { CONNECTORS, rssConnector, type ConnectorContext, type SourceItem } from "./sources";
 import {
+  buildEvidence,
+  buildEvidencePrompt,
+  collectContributorCount,
+  formatRadar,
+  parseEvidenceResponse,
+  rankItems,
+  runRadarCollectors,
+  type Evidence,
+  type NarrativeField,
+} from "./radar";
+import {
   DEFAULT_PERSONALITY,
   applyPersonalityPatch,
   buildPersonaBlock,
@@ -2773,6 +2784,32 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  if (trimmed === "/radar" || trimmed.startsWith("/radar ")) {
+    // ORBIT 6.0 Stage 3: open-source radar. No topic → most-tracked
+    // interest topic (honest default from real data, not a guess).
+    let topic = trimmed.slice("/radar".length).trim();
+    if (!topic) {
+      const top = await dbTimeout(
+        "radarDefaultTopic",
+        env.DB
+          .prepare("SELECT topic FROM interests ORDER BY count DESC, last_seen DESC LIMIT 1")
+          .first<{ topic: string }>(),
+      );
+      topic = top?.topic ?? "";
+    }
+    if (!topic) {
+      await sendText(env, chatId, "Usage: /radar <topic> — open-source projects, releases and discussions for a topic.");
+      return;
+    }
+    try {
+      await sendText(env, chatId, await runRadar(env, topic.slice(0, 80)));
+    } catch (e) {
+      console.error("radar error", e);
+      await sendText(env, chatId, `Radar failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return;
+  }
+
   if (trimmed === "/schedule") {
     await sendText(env, chatId, await scheduleOverview(env));
     return;
@@ -4683,6 +4720,66 @@ async function runResearch(env: Env, query: string): Promise<string> {
   }
   if (errors.length) lines.push("", `Some sources failed: ${errors.join("; ")}`);
   return lines.join("\n");
+}
+
+// ---------- Open-source radar (ORBIT 6.0 Stage 3: /radar) ----------
+
+// One radar sweep: 6 collectors behind a hard budget, in-run dedupe,
+// recency+relevance ranking (never popularity), contributor enrichment for
+// the top GitHub items, then ONE extraction call for the narrative evidence
+// fields — parse failure degrades to all-"unknown", never a guess.
+async function runRadar(env: Env, topic: string): Promise<string> {
+  const budget = new RateBudget(10); // 6 collectors + <=2 release feeds + <=2 contributor calls
+  const ctx: ConnectorContext = { deps: WATCH_DEPS, token: env.GITHUB_TOKEN, budget };
+  const { items, errors } = await runRadarCollectors(topic, ctx);
+
+  // In-run dedupe (same URL collected by two connectors).
+  const seen = new Set<string>();
+  const unique = items.filter((it) => {
+    const key = it.url.replace(/[#?].*$/, "").toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  const ranked = rankItems(unique, topic, Date.now()).slice(0, 6);
+
+  // Contributor counts only for the top GitHub projects, budget permitting.
+  for (const it of ranked) {
+    if (it.kind !== "new-project" || !/^[^/\s]+\/[^/\s]+$/.test(it.name)) continue;
+    if (budget.remaining <= 2) break;
+    if (!budget.spend()) break;
+    const n = await collectContributorCount(it.name, ctx);
+    if (n != null) it.contributorCount = n;
+  }
+
+  // One extraction call for docs/hardware/pricing/limitations (D8 fences).
+  let extracted: Record<number, Partial<Record<NarrativeField, string>>> = {};
+  if (ranked.length) {
+    try {
+      const prompt = buildEvidencePrompt(ranked);
+      const resp = await callLLM(
+        env,
+        [
+          { role: "system", content: prompt.system },
+          { role: "user", content: prompt.user },
+        ],
+        undefined,
+        CRON_MAX_TOKENS,
+      );
+      const t = resp.choices?.[0]?.message?.content ?? "";
+      if (t) extracted = parseEvidenceResponse(t, ranked.length);
+    } catch (e) {
+      console.error("radar evidence extraction failed (fields stay unknown):", e);
+    }
+  }
+
+  const evidence = new Map<string, Evidence>();
+  for (const [i, it] of ranked.entries()) {
+    evidence.set(it.url, buildEvidence(it, extracted[i]));
+  }
+
+  return formatRadar(ranked, evidence, topic, errors);
 }
 
 // ---------- Daily briefing (cron) ----------

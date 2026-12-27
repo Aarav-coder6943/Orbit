@@ -84,6 +84,35 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   parsing through the real guarded fetch path — 735 bot + 116 desktop
   green; migration applies cleanly to local D1 (18/18).
 
+### Stage 3 — Open-source radar (P3)
+
+- New `src/radar.ts` — the `opensource-radar` skill as pure module +
+  command + prompt (D1, no plugin runtime):
+  - **Collectors** (keyless, all through `fetchGuarded`): GitHub
+    recent-projects search (`created:>7d`, sorted by update recency —
+    trending proxy, **not star-ranked**), GitHub release Atom feeds for
+    active topic repos, PyPI newest-packages feed filtered to topic
+    matches, plus HN/Hugging Face/npm via the Stage 2 connectors. One
+    hard budget per sweep; failures recorded, run continues.
+  - **Structured evidence (P3)**: license (SPDX, `NOASSERTION`→unknown),
+    update history (API dates only), contributor counts (Link-header
+    enrichment, only for top GitHub items, failure→unknown), docs,
+    hardware, pricing, limitations (one extraction LLM call under a
+    strict unknown-unless-stated rule; unparseable response → all
+    unknown, never a guess).
+  - **No star-ranking by construction**: `RadarItem` has no popularity
+    field, `radarScore` takes only recency + topic relevance, the
+    formatter never renders popularity (header states the ordering).
+  - `/radar [topic]` — no topic defaults to the most-tracked interest
+    topic (real data, not a guess); top 6 items by recency + relevance.
+- 30 new tests (`tests/radar.test.ts`): evidence completeness (all 7
+  fields always), unknown-field honesty (NOASSERTION/empty/non-string →
+  unknown; extraction can't override API fields), no star-ranking (item
+  has no stars field, fresh beats starred, output has no popularity),
+  collector fixtures through the real guarded fetch path, injection-
+  resistant extraction prompt, robust JSON parsing (garbage → unknown) —
+  **765 bot + 116 desktop green**, tsc clean.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.
