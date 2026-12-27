@@ -7,6 +7,30 @@ ORBIT 1.0-3.0 predate this file: their history lives in git and in the
 frozen `orbit-v1/`-`orbit-v3/` snapshots (see the repository root README).
 Each phase shipped with its own doc, tests, tag and rollback plan.
 
+## [6.0.0] - unreleased
+
+ORBIT 6.0 develops in `orbit-v6/` (forked from the frozen `orbit-v5/`,
+same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
+
+### Stage 0 — Reliability
+
+- **Cron failures are now recorded, not deleted:** `releaseRun()` deleted the
+  `cron_runs` claim on failure, making missed briefings/discoveries invisible
+  after the fact (Dec 20/21/24/25 briefing rows were missing for exactly this
+  reason). Failures now store `result='failed: …'` (`failRun`); `claimRun`
+  clears recorded failures before a same-day retry, so retries still work.
+- **Check-in runs always terminate:** `runCasualCheckin` claimed its day but
+  finished on no path — every checkin row was stuck at `running` (Dec 24/25
+  evidence). It now records `sent`/`quiet`/`blocked: …`/`failed: …` on every
+  exit. The discovery HN early-return likewise fails its claim instead of
+  stranding it.
+- **Cron LLM token budget:** `callLLM` takes a `maxTokens` override —
+  discovery/briefing/weekly use 2000 (chat stays 900) with one doubling
+  retry (cap 4000) when `finish_reason=length` empties the message. That
+  truncation caused 8 of 9 failed discovery days in Dec 2026.
+- New modules: `src/cronruns.ts` (ledger), `src/llmBudget.ts` (budget policy);
+  18 new tests (`tests/stage0.test.ts`) — 660 bot + 116 desktop green.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

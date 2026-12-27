@@ -55,7 +55,7 @@ responses, calibrated personality, proactive check-ins. See
 | 5.1-3 | Personality calibration: project/technical contexts, humour table, robotic-phrase bans, repair rules | ✅ 2026-12-15 |
 | 5.1-4 | Proactive check-ins: grounded candidates, frequency caps, quiet hours, `/proactive` + `/quiet` | ✅ 2026-12-15 |
 | 5.1-5 | Efficiency metrics + conversational evaluation suite + ORBIT 5.1 report | ✅ 2026-12-15 |
-| 6.0-0 | Reliability: cron failures recorded (not deleted), checkin runs finish, cron LLM token budget | ⬜ planned |
+| 6.0-0 | Reliability: cron failures recorded (not deleted), checkin runs finish, cron LLM token budget | ✅ 2026-12-27 |
 | 6.0-1 | Interest intelligence: weighted 7-category profile, feedback learning (migration `0017`) | ⬜ planned |
 | 6.0-2 | Web research engine (`personal-intelligence`): multi-source search, dedupe, verification (migration `0018`) | ⬜ planned |
 | 6.0-3 | Open-source radar (`opensource-radar`): GitHub/HN/HF/PyPI/npm with evidence, not star-ranked | ⬜ planned |
@@ -67,7 +67,7 @@ responses, calibrated personality, proactive check-ins. See
 | 6.0-9 | Security: shared SSRF guard, prompt-injection resistance suite | ⬜ planned |
 | 6.0-10 | Docs, changelog, backup export list, release gate (deploy needs approval) | ⬜ planned |
 
-Run tests: `cd bot && npm test` (642 unit tests) and `cd desktop && npm test` (116 agent tests).
+Run tests: `cd bot && npm test` (660 unit tests) and `cd desktop && npm test` (116 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 Deploy: `cd bot && npx wrangler deploy` (from `orbit-v6/bot` — same Worker, same D1).

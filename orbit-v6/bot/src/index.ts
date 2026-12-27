@@ -2,6 +2,8 @@
 // Telegram pushes updates to /telegram/webhook (no polling, no always-on process).
 
 import { todayIST, addDays } from "./time";
+import { claimRun, failRun, finishRun } from "./cronruns";
+import { CHAT_MAX_TOKENS, CRON_MAX_TOKENS, nextTokenBudget } from "./llmBudget";
 import {
   DEFAULT_PERSONALITY,
   applyPersonalityPatch,
@@ -984,7 +986,6 @@ const TOOLS = [
 
 const MAX_TOOL_ROUNDS = 4;
 const HISTORY_LIMIT = 24;          // messages kept per chat
-const MAX_TOKENS = 900;
 
 // Read-only web fetch (M6): public http(s) only, bounded size/time.
 const FETCH_MAX_BYTES = 100_000;
@@ -1654,7 +1655,7 @@ function llmDailyLimit(env: Env): number {
   return Number.isFinite(n) && n > 0 ? n : LLM_DAILY_DEFAULT;
 }
 
-async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promise<ChatResp> {
+async function callLLM(env: Env, messages: unknown[], tools?: unknown[], maxTokens = CHAT_MAX_TOKENS): Promise<ChatResp> {
   // Try primary then fallback explicitly. OpenRouter's models[] routing only
   // covers HTTP errors — a reasoning model returning content=null (HTTP 200)
   // never triggers it, so we retry on the fallback ourselves.
@@ -1667,53 +1668,66 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[]): Promis
   const dayKey = `llm:${new Date().toISOString().slice(0, 10)}`;
   const limit = llmDailyLimit(env);
   for (const model of attempts) {
-    const used = await dbTimeout(
-      "llmCounter",
-      env.DB
-        .prepare(
-          "INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
-        )
-        .bind(dayKey)
-        .first<{ value: number }>(),
-    );
-    if ((used?.value ?? 1) > limit) throw new Error("LLM_DAILY_LIMIT");
-    const body = {
-      model,
-      messages,
-      ...(tools ? { tools } : {}),
-      max_tokens: MAX_TOKENS,
-    };
-    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(body),
-      // ORBIT 5.1 health fix: free-model endpoints occasionally hang for
-      // minutes. Without a timeout the waitUntil turn never settles, the
-      // isolate is terminated and the user sees NO reply at all (2026-12-15
-      // incident: 3 turns lost this way). A hung call now becomes a caught
-      // error with a visible reply instead of silence.
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (res.status === 429) throw new Error("QUOTA");
-    if (!res.ok) {
-      lastErr = new Error(`openrouter ${res.status} for ${model}: ${await res.text()}`);
-      continue;
-    }
-    const data = (await res.json()) as ChatResp;
-    const msg = data.choices?.[0]?.message;
-    if (data.choices?.length && !msg?.content && !msg?.tool_calls) {
-      lastErr = new Error(
-        `empty content from ${model} (finish_reason=${(data.choices[0] as { finish_reason?: string }).finish_reason})`,
+    let budget = maxTokens;
+    let budgetRetried = false;
+    for (;;) {
+      const used = await dbTimeout(
+        "llmCounter",
+        env.DB
+          .prepare(
+            "INSERT INTO counters (name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
+          )
+          .bind(dayKey)
+          .first<{ value: number }>(),
       );
-      continue;
+      if ((used?.value ?? 1) > limit) throw new Error("LLM_DAILY_LIMIT");
+      const body = {
+        model,
+        messages,
+        ...(tools ? { tools } : {}),
+        max_tokens: budget,
+      };
+      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+        // ORBIT 5.1 health fix: free-model endpoints occasionally hang for
+        // minutes. Without a timeout the waitUntil turn never settles, the
+        // isolate is terminated and the user sees NO reply at all (2026-12-15
+        // incident: 3 turns lost this way). A hung call now becomes a caught
+        // error with a visible reply instead of silence.
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (res.status === 429) throw new Error("QUOTA");
+      if (!res.ok) {
+        lastErr = new Error(`openrouter ${res.status} for ${model}: ${await res.text()}`);
+        break;
+      }
+      const data = (await res.json()) as ChatResp;
+      const msg = data.choices?.[0]?.message;
+      if (data.choices?.length && !msg?.content && !msg?.tool_calls) {
+        const finish = (data.choices[0] as { finish_reason?: string }).finish_reason;
+        // ORBIT 6.0: reasoning models sometimes burn the whole budget before
+        // emitting visible content (finish_reason=length, content="") — this
+        // silently killed the discovery cron on 8 of 9 days in Dec 2026.
+        // One doubling retry per model, then fall through to the fallback.
+        const next = nextTokenBudget(finish, budget, budgetRetried);
+        if (next !== null) {
+          budgetRetried = true;
+          budget = next;
+          continue;
+        }
+        lastErr = new Error(`empty content from ${model} (finish_reason=${finish})`);
+        break;
+      }
+      // ORBIT 5.1 Phase 5 metric: cumulative tokens per UTC day (report only).
+      const tokens = data.usage?.total_tokens;
+      if (tokens) await bumpCounter(env.DB, `tokens:${new Date().toISOString().slice(0, 10)}`, Math.round(tokens));
+      return data;
     }
-    // ORBIT 5.1 Phase 5 metric: cumulative tokens per UTC day (report only).
-    const tokens = data.usage?.total_tokens;
-    if (tokens) await bumpCounter(env.DB, `tokens:${new Date().toISOString().slice(0, 10)}`, Math.round(tokens));
-    return data;
   }
   throw lastErr;
 }
@@ -4373,29 +4387,10 @@ async function handleAutoSweep(env: Env): Promise<string> {
 
 // ---------- Daily briefing (cron) ----------
 
-// Cron idempotency (P3): a job claims its IST day in cron_runs before doing
-// work; a duplicate fire (retry, manual double-click) sees the claim and
-// no-ops. Failures release the claim so the same day can retry. force=true
-// (manual test endpoint) takes over an existing claim instead.
-async function claimRun(db: D1Database, job: string, day: string, force = false): Promise<boolean> {
-  if (force) {
-    await db
-      .prepare("DELETE FROM cron_runs WHERE job = ? AND day = ?")
-      .bind(job, day)
-      .run();
-  }
-  const res = await db
-    .prepare("INSERT INTO cron_runs (job, day, ran_at, result) VALUES (?, ?, ?, 'running') ON CONFLICT (job, day) DO NOTHING")
-    .bind(job, day, new Date().toISOString())
-    .run();
-  return force || res.meta.changes > 0;
-}
-async function releaseRun(db: D1Database, job: string, day: string): Promise<void> {
-  await db.prepare("DELETE FROM cron_runs WHERE job = ? AND day = ? AND result = 'running'").bind(job, day).run();
-}
-async function finishRun(db: D1Database, job: string, day: string, result: string): Promise<void> {
-  await db.prepare("UPDATE cron_runs SET result = ? WHERE job = ? AND day = ?").bind(result, job, day).run();
-}
+// Cron idempotency (P3): claim/finish/fail now live in ./cronruns — ORBIT
+// 6.0 Stage 0: failures RECORD `failed: …` instead of deleting the claim,
+// so a missed briefing/discovery is visible in cron_runs after the fact
+// (the old releaseRun() deleted the row, which hid Dec 20/21/24/25 failures).
 
 /** /schedule — deterministic day view + routines + upcoming exceptions + mode. */
 async function scheduleOverview(env: Env): Promise<string> {
@@ -5232,7 +5227,7 @@ async function runFollowups(env: Env, force = false): Promise<string> {
     await finishRun(env.DB, "followups", day, "sent");
     return `sent ${items.length} follow-up(s) to ${chatId}`;
   } catch (e) {
-    await releaseRun(env.DB, "followups", day);
+    await failRun(env.DB, "followups", day, e instanceof Error ? e.message : String(e));
     throw e;
   }
 }
@@ -5254,7 +5249,12 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
     .join("\n");
 
   const idsRes = await fetch("https://hacker-news.firebaseio.com/v0/topstories.json");
-  if (!idsRes.ok) return `failed: HN ${idsRes.status}`;
+  if (!idsRes.ok) {
+    // Fail the claim instead of returning: an early return used to leave the
+    // row stuck at 'running' forever (invisible failure, blocks same-day retry).
+    await failRun(env.DB, "discovery", today, `HN ${idsRes.status}`);
+    return `failed: HN ${idsRes.status}`;
+  }
   const ids = ((await idsRes.json()) as number[]).slice(0, 25);
   const items = await Promise.all(
     ids.map(async (id) => {
@@ -5290,10 +5290,10 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
   ];
 
   try {
-    const resp = await callLLM(env, await withPersona(env, messages));
+    const resp = await callLLM(env, await withPersona(env, messages), undefined, CRON_MAX_TOKENS);
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
-      await releaseRun(env.DB, "discovery", today);
+      await failRun(env.DB, "discovery", today, "empty LLM response");
       return `failed: empty LLM response`;
     }
     await sendText(env, chatId, `ORBIT discovery — ${today}\n\n${text}`);
@@ -5305,7 +5305,7 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
     await finishRun(env.DB, "discovery", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
-    await releaseRun(env.DB, "discovery", today);
+    await failRun(env.DB, "discovery", today, e instanceof Error ? e.message : String(e));
     return `failed: ${e instanceof Error ? e.message : String(e)}`;
   }
 }
@@ -5368,10 +5368,10 @@ async function runBriefing(env: Env, force = false, dry = false): Promise<string
       },
     ];
 
-    const resp = await callLLM(env, await withPersona(env, messages));
+    const resp = await callLLM(env, await withPersona(env, messages), undefined, CRON_MAX_TOKENS);
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
-      if (!dry) await releaseRun(env.DB, "briefing", today);
+      if (!dry) await failRun(env.DB, "briefing", today, "empty LLM response");
       return `failed: empty LLM response (${JSON.stringify(resp).slice(0, 200)})`;
     }
     const remShown = remBlock ? `\n\n${remBlock}` : "";
@@ -5381,7 +5381,7 @@ async function runBriefing(env: Env, force = false, dry = false): Promise<string
     await finishRun(env.DB, "briefing", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
-    if (!dry) await releaseRun(env.DB, "briefing", today);
+    if (!dry) await failRun(env.DB, "briefing", today, e instanceof Error ? e.message : String(e));
     throw e;
   }
 }
@@ -5463,7 +5463,7 @@ async function runProactive(env: Env, force = false, dry = false): Promise<strin
     );
     return `sent to ${chatId}`;
   } catch (e) {
-    if (!dry) await releaseRun(env.DB, "proactive", today);
+    if (!dry) await failRun(env.DB, "proactive", today, e instanceof Error ? e.message : String(e));
     throw e;
   }
 }
@@ -5530,7 +5530,12 @@ async function runCasualCheckin(env: Env, force = false, dry = false): Promise<s
       if (!check.ok) {
         // Structural blocks (switch/quiet/caps/gap) apply to every
         // candidate — only a duplicate blocks THIS one.
-        if (check.reason !== "duplicate_trigger") return `blocked: ${check.reason}`;
+        if (check.reason !== "duplicate_trigger") {
+          // ORBIT 6.0: this early return used to leave the claim stuck at
+          // 'running' forever (every checkin row showed running for days).
+          if (!dry) await finishRun(env.DB, "checkin", today, `blocked: ${check.reason}`);
+          return `blocked: ${check.reason}`;
+        }
         continue;
       }
       const text = buildCheckinMessage(candidate, persona.config, today, istHour(now));
@@ -5544,11 +5549,14 @@ async function runCasualCheckin(env: Env, force = false, dry = false): Promise<s
         chatId,
         setProactiveRef(dlg, { category: "casual", trigger: candidate.trigger, at: now.toISOString() }, now.toISOString()),
       );
+      if (!dry) await finishRun(env.DB, "checkin", today, "sent");
       return `sent to ${chatId}: ${candidate.id}`;
     }
+    if (!dry) await finishRun(env.DB, "checkin", today, "quiet");
     return "quiet: no eligible check-in";
   } catch (e) {
     console.error("checkin error", e);
+    if (!dry) await failRun(env.DB, "checkin", today, e instanceof Error ? e.message : String(e));
     return `failed: ${e instanceof Error ? e.message : String(e)}`;
   }
 }
@@ -5613,17 +5621,17 @@ async function runWeekly(env: Env, force = false): Promise<string> {
           `use only the measured stats and overdue list below. If the week was quiet, say so plainly.\n\n${weekStats}\n\nOverdue open:\n${overdueLines || "(none)"}`,
       },
     ];
-    const resp = await callLLM(env, await withPersona(env, messages));
+    const resp = await callLLM(env, await withPersona(env, messages), undefined, CRON_MAX_TOKENS);
     const text = resp.choices?.[0]?.message?.content?.trim();
     if (!text) {
-      await releaseRun(env.DB, "weekly", today);
+      await failRun(env.DB, "weekly", today, "empty LLM response");
       return "failed: empty LLM response";
     }
     await sendText(env, chatId, `ORBIT weekly review\n\nMEASURED\n${weekStats}\n\nINTERPRETATION (model)\n${text}`);
     await finishRun(env.DB, "weekly", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
-    await releaseRun(env.DB, "weekly", today);
+    await failRun(env.DB, "weekly", today, e instanceof Error ? e.message : String(e));
     throw e;
   }
 }
