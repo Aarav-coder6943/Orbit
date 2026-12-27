@@ -142,6 +142,35 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   browser), tri-state honesty, drop rules, 7-part format, generic-item
   filtering — **798 bot + 116 desktop green**, tsc clean.
 
+### Stage 5 — Discovery memory (P9/P1-feedback/D4)
+
+- New `src/discoveries.ts`: period queries (`day|week|month|all`,
+  ISO lower bounds, category + keyword filters, clamped limits),
+  **provenance-split display** (source facts verbatim on the `source:`
+  line; AI text only on an `AI:`-prefixed line and only when it exists;
+  missing dates render as "date not given by source" — never invented),
+  and **idempotent feedback writes** (same action twice → `unchanged`, no
+  second UPDATE, so interest deltas move exactly once).
+- **Radar write path**: `/radar` now persists its top items to
+  `discoveries` (cross-run dedupe, `single_source` verification,
+  stage via the announcement/release classifier) — a storage failure is
+  logged and never blocks the reply.
+- **Feedback → interest loop (P1)**: two new LLM tools —
+  `query_discoveries` (answers "what did you discover this week"
+  conversationally; tool output carries **no internal IDs**, D9) and
+  `set_discovery_feedback` (save/explore/reject/ignore looked up by
+  title, so chat never needs an ID). Feedback updates the row (explore
+  also sets `explored`) and feeds Stage 1 through the new
+  `interests.applyDiscoveryFeedback` delta hook (normalizes category,
+  refuses `log`, reads current delta itself, tolerates pre-migration
+  production where the profile row doesn't exist yet).
+- `/discoveries [day|week|month|all]` management command (IDs allowed
+  here; conversational paths never show them).
+- 28 new tests (`discoveries.test.ts` 22 + `interests.test.ts` delta-hook
+  6): period math, query filters, provenance rendering, ID visibility,
+  idempotency, feedback→delta loop incl. fallback categorization and
+  missing-profile safety — **826 bot + 116 desktop green**, tsc clean.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

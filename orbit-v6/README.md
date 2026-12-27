@@ -134,6 +134,7 @@ Orbit/
 | `/research <topic>` | Multi-source research (HN, news, GitHub, Hugging Face, npm; or a feed URL) — deduped, verified, saved to discovery memory |
 | `/radar [topic]` | Open-source radar: new projects, releases, discussions, models, packages with structured evidence (license/updates/contributors/docs/hardware/pricing/limitations — unknown stays "unknown"); recency + relevance ordered, never star-ranked |
 | `/profile` | Relevance profile: projects + hardware the scorer matches against (`project <name> \| <desc>`, `hw <line>`, `reset`) |
+| `/discoveries [day\|week\|month\|all]` | Discovery memory with provenance split — source facts verbatim, AI notes marked `AI:`; feedback via `save/explore/reject/ignore` also tunes the interest profile |
 | `/personality` | Tone config: humour, verbosity, formality, emoji, sarcasm (set: `/personality humour=low`) |
 | `/proactive` | Casual check-in controls: status, `/proactive off` (operational updates unaffected), `/proactive 3` (weekly cap) |
 | `/quiet` | Pause casual check-ins: `/quiet 8h`, `/quiet until 7pm`, `/quiet off` |

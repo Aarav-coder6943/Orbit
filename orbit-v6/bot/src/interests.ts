@@ -315,6 +315,7 @@ export interface InterestDb {
     bind(...params: unknown[]): {
       run(): Promise<{ meta: { changes: number } }>;
       all<T>(): Promise<{ results: T[] | null }>;
+      first<T>(): Promise<T | null>;
     };
     all<T>(): Promise<{ results: T[] | null }>;
   };
@@ -394,4 +395,41 @@ export async function resetLearnedDeltas(db: InterestDb, now: string): Promise<n
     .bind(now)
     .run();
   return res.meta.changes;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5 delta hook — discovery feedback → learned interest movement
+// ---------------------------------------------------------------------------
+
+export interface DiscoveryFeedbackOutcome {
+  category: InterestCategory;
+  step: number;
+  newDelta: number;
+  changed: boolean;
+}
+
+/**
+ * Feed a discovery feedback action (save/explore/reject/ignore) into the
+ * Stage 1 learned deltas. Normalizes the category (falls back to the
+ * topic classifier), rejects 'log' (a tally is not feedback), and reads the
+ * CURRENT delta itself so the caller can't double-apply. Profile row
+ * missing (pre-migration) → null: the discovery feedback is still saved by
+ * the caller, no weights move, nothing throws.
+ */
+export async function applyDiscoveryFeedback(
+  db: InterestDb,
+  category: string,
+  action: string,
+  topic: string,
+  now: string,
+): Promise<DiscoveryFeedbackOutcome | null> {
+  if (!isFeedbackAction(action) || action === "log") return null;
+  const cat = normalizeCategory(category) ?? categorizeTopic(topic);
+  const cur = await db
+    .prepare("SELECT learned_delta FROM interest_profile WHERE category = ?")
+    .bind(cat)
+    .first<{ learned_delta: number }>();
+  if (!cur) return null;
+  const { step, newDelta } = await applyFeedback(db, cat, action, topic, now, cur.learned_delta);
+  return { category: cat, step, newDelta, changed: newDelta !== cur.learned_delta };
 }

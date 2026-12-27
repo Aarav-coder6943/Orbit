@@ -7,6 +7,7 @@ import { CHAT_MAX_TOKENS, CRON_MAX_TOKENS, nextTokenBudget } from "./llmBudget";
 import {
   INTEREST_CATEGORIES,
   INTEREST_LABELS,
+  applyDiscoveryFeedback,
   applyFeedback,
   categorizeTopic,
   formatInterestProfile,
@@ -17,6 +18,13 @@ import {
   resetLearnedDeltas,
   setBaseWeight,
 } from "./interests";
+import {
+  formatDiscoveries,
+  isDiscoveryFeedback,
+  normalizePeriod,
+  queryDiscoveries,
+  setDiscoveryFeedback,
+} from "./discoveries";
 import {
   RateBudget,
   advanceRotation,
@@ -560,6 +568,46 @@ const TOOLS = [
           },
         },
         required: ["topic"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "query_discoveries",
+      description:
+        "Search ORBIT's discovery memory (finds from research and the open-source radar). Use when the user asks what was discovered recently, e.g. 'what did you find this week'. Source facts are original; AI notes are prefixed 'AI:'.",
+      parameters: {
+        type: "object",
+        properties: {
+          period: {
+            type: "string",
+            enum: ["day", "week", "month", "all"],
+            description: "Time window (default week)",
+          },
+          category: { type: "string", description: "Optional interest category filter, e.g. ai-ml" },
+          q: { type: "string", description: "Optional keyword filter over titles and extracts" },
+          limit: { type: "number", description: "Max items, default 10" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "set_discovery_feedback",
+      description:
+        "Record the user's reaction to a discovery: save (keep it), explore (they opened it), reject (not relevant), ignore (not interested). Feeds the interest profile. Call when the user explicitly reacts to a discovered item.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: {
+            type: "string",
+            description: "The discovery's exact title (from /discoveries or query_discoveries output)",
+          },
+          action: { type: "string", enum: ["save", "explore", "reject", "ignore"] },
+        },
+        required: ["title", "action"],
       },
     },
   },
@@ -2903,6 +2951,23 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     return;
   }
 
+  if (trimmed === "/discoveries" || trimmed.startsWith("/discoveries ")) {
+    // ORBIT 6.0 Stage 5: discovery memory list (management command — IDs
+    // allowed here; conversational replies go through the tool without).
+    const rest = trimmed.slice("/discoveries".length).trim();
+    const period = normalizePeriod(rest);
+    if (!period) {
+      await sendText(env, chatId, "Usage: /discoveries [day|week|month|all]");
+      return;
+    }
+    const rows = await dbTimeout(
+      "discoveriesList",
+      queryDiscoveries(env.DB, { period, limit: 10 }),
+    );
+    await sendText(env, chatId, formatDiscoveries(rows ?? [], { period, includeIds: true }));
+    return;
+  }
+
   if (trimmed === "/schedule") {
     await sendText(env, chatId, await scheduleOverview(env));
     return;
@@ -3621,6 +3686,51 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
                   applyFeedback(env.DB, cat, "log", topic, new Date().toISOString(), row?.learned_delta ?? 0),
                 );
                 output = `interest tallied: ${topic} (${cat})`;
+              }
+            } else if (call.function.name === "query_discoveries") {
+              const period = normalizePeriod(String(args.period ?? "")) ?? "week";
+              const rows = await dbTimeout(
+                "discQuery",
+                queryDiscoveries(env.DB, {
+                  period,
+                  category: String(args.category ?? "").trim() || undefined,
+                  q: String(args.q ?? "").trim() || undefined,
+                  limit: args.limit ? Number(args.limit) : undefined,
+                }),
+              );
+              // includeIds: false — tool output feeds the reply, and D9
+              // keeps internal IDs out of conversational text.
+              output = formatDiscoveries(rows ?? [], { period, includeIds: false });
+            } else if (call.function.name === "set_discovery_feedback") {
+              const title = String(args.title ?? "").trim().slice(0, 200);
+              const action = String(args.action ?? "");
+              if (!title || !isDiscoveryFeedback(action)) {
+                output = "error: title and action (save/explore/reject/ignore) required";
+              } else {
+                const now = new Date().toISOString();
+                const res = await dbTimeout(
+                  "discFeedback",
+                  setDiscoveryFeedback(env.DB, { title }, action, now),
+                );
+                if (!res || res.status === "not-found") {
+                  output = `error: no discovery titled "${title}"`;
+                } else if (res.status === "unchanged") {
+                  output = `already recorded: ${action}`;
+                } else {
+                  const hook = await dbTimeout(
+                    "discDelta",
+                    applyDiscoveryFeedback(
+                      env.DB,
+                      res.row?.category ?? "",
+                      action,
+                      res.row?.title ?? title,
+                      now,
+                    ),
+                  );
+                  output = hook
+                    ? `recorded ${action}: ${title} (interest ${hook.category} ${hook.step >= 0 ? "+" : ""}${hook.step.toFixed(2)} → ${hook.newDelta.toFixed(2)})`
+                    : `recorded ${action}: ${title}`;
+                }
               }
             } else if (call.function.name === "fetch_url") {
               output = await fetchUrlText(String(args.url ?? ""));
@@ -4900,6 +5010,45 @@ async function runRadar(env: Env, topic: string): Promise<string> {
   const evidence = new Map<string, Evidence>();
   for (const [i, it] of ranked.entries()) {
     evidence.set(it.url, buildEvidence(it, extracted[i]));
+  }
+
+  // Stage 5 write path: persist the sweep to discovery memory (P9), with
+  // the same cross-run dedupe /research uses. A storage failure is logged
+  // and never blocks the reply.
+  const nowIso = new Date().toISOString();
+  const sinceIso = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  for (const it of ranked) {
+    try {
+      const canonical = canonicalUrl(it.url);
+      const hash = await contentHash(it.name);
+      const dup = await dbTimeout(
+        "radarDup",
+        findDuplicate(env.DB, canonical, hash, it.name, sinceIso),
+      );
+      if (dup) continue;
+      const id = await dbTimeout("radarId", nextId(env.DB, "discovery"));
+      if (!id) break;
+      await dbTimeout(
+        "radarInsert",
+        insertDiscovery(env.DB, {
+          id,
+          url: it.url,
+          urlCanonical: canonical,
+          title: it.name,
+          publishedAt: it.publishedAt,
+          discoveredAt: nowIso,
+          category: categorizeTopic(`${it.name} ${it.excerpt}`),
+          sourceName: it.sourceName,
+          extract: it.excerpt,
+          contentHash: hash,
+          verification: "single_source", // radar sees one source per item
+          stage: classifyStage(it.name, it.excerpt),
+          flags: null,
+        }),
+      );
+    } catch (e) {
+      console.error("radar persist:", e instanceof Error ? e.message : e);
+    }
   }
 
   return formatRadar(ranked, evidence, topic, errors);

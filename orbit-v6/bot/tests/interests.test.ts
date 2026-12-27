@@ -22,6 +22,7 @@ import {
   nextLearnedDelta,
   normalizeCategory,
   parseWeight,
+  applyDiscoveryFeedback,
   applyFeedback,
   resetLearnedDeltas,
   setBaseWeight,
@@ -96,12 +97,18 @@ function fakeDb(state: State): InterestDb {
           }
           return { meta: { changes } };
         }
+        if (sql.includes("SELECT learned_delta FROM interest_profile")) {
+          const [category] = params as [string];
+          const row = state.profile.get(category);
+          return row ? { learned_delta: row.delta } : null;
+        }
         throw new Error(`unexpected sql: ${sql}`);
       };
       return {
         bind: (...params: unknown[]) => ({
           run: async () => exec(params),
           all: async <T>() => exec(params) as { results: T[] | null },
+          first: async <T>() => exec(params) as T | null,
         }),
         all: async <T>() => exec([]) as { results: T[] | null },
       };
@@ -357,5 +364,70 @@ describe("formatInterestProfile", () => {
       [],
     );
     expect(msg).not.toContain("bogus");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stage 5: discovery feedback → learned interest deltas (the delta hook)
+// ---------------------------------------------------------------------------
+
+describe("applyDiscoveryFeedback (feedback→delta loop)", () => {
+  const NOW = "2026-12-27T00:00:00Z";
+
+  it("save moves the learned delta and reports the outcome", async () => {
+    const state = seedState();
+    const db = fakeDb(state);
+    const out = await applyDiscoveryFeedback(db, "ai-ml", "save", "AI agents release", NOW);
+    expect(out).toMatchObject({ category: "ai-ml", changed: true });
+    expect(out!.step).toBeCloseTo(FEEDBACK_DELTA.save);
+    expect(out!.newDelta).toBeCloseTo(0.08);
+    expect(state.profile.get("ai-ml")!.delta).toBeCloseTo(0.08);
+    expect(state.profile.get("ai-ml")!.base).toBe(0.5); // base untouched
+    expect(state.events).toHaveLength(1);
+    expect(state.events[0]).toMatchObject({ action: "save", topic: "AI agents release" });
+  });
+
+  it("reject moves the delta down", async () => {
+    const state = seedState();
+    const db = fakeDb(state);
+    const out = await applyDiscoveryFeedback(db, "education", "reject", "quiz app", NOW);
+    expect(out!.newDelta).toBeCloseTo(-0.1);
+    expect(state.profile.get("education")!.delta).toBeCloseTo(-0.1);
+  });
+
+  it("'log' and unknown actions are refused with no write at all", async () => {
+    const state = seedState();
+    const db = fakeDb(state);
+    state.sqlLog.length = 0;
+    expect(await applyDiscoveryFeedback(db, "ai-ml", "log", "x", NOW)).toBeNull();
+    expect(await applyDiscoveryFeedback(db, "ai-ml", "banana", "x", NOW)).toBeNull();
+    expect(state.sqlLog).toHaveLength(0);
+    expect(state.events).toHaveLength(0);
+  });
+
+  it("an unknown category falls back to the topic classifier", async () => {
+    const state = seedState();
+    const db = fakeDb(state);
+    const out = await applyDiscoveryFeedback(db, "bogus-category", "explore", "Raspberry Pi sensors", NOW);
+    expect(out!.category).toBe("hardware");
+    expect(state.profile.get("hardware")!.delta).toBeCloseTo(FEEDBACK_DELTA.explore);
+  });
+
+  it("missing profile row → null, nothing written (pre-migration production)", async () => {
+    const state = seedState();
+    const db = fakeDb(state);
+    state.profile.delete("education");
+    const out = await applyDiscoveryFeedback(db, "education", "save", "x", NOW);
+    expect(out).toBeNull();
+    expect(state.events).toHaveLength(0);
+  });
+
+  it("reads the current delta each call — repeat feedback accumulates", async () => {
+    const state = seedState();
+    const db = fakeDb(state);
+    await applyDiscoveryFeedback(db, "ai-ml", "reject", "x", NOW);
+    await applyDiscoveryFeedback(db, "ai-ml", "reject", "x", NOW);
+    expect(state.profile.get("ai-ml")!.delta).toBeCloseTo(-0.2);
+    expect(state.events).toHaveLength(2);
   });
 });
