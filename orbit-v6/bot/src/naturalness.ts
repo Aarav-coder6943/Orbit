@@ -141,3 +141,60 @@ export function captureFollowUp(reply: string, nowIso: string): PendingOpen | nu
   if (q && FORMULAIC_OFFER_Q.test(q)) return null;
   return captureOpenQuestion(reply, nowIso);
 }
+
+// ---------------------------------------------------------------------------
+// Turn-deadline fallback (ORBIT 6.0 hotfix, 2026-12-28)
+// ---------------------------------------------------------------------------
+
+/** Tool names that only read — anything else is treated as a mutation. */
+const READ_ONLY_PREFIXES = ["search_", "list_", "get_", "query_"];
+
+/** Friendly, ID-free phrases per mutation tool (P5: no robotic op names). */
+const MUTATION_PHRASES: Record<string, string> = {
+  save_record: "saved your note",
+  update_record: "updated that record",
+  delete_record: "removed the record",
+  create_schedule: "added the schedule",
+  update_schedule: "updated your schedule",
+  delete_schedule: "removed the schedule",
+  create_reminder: "set your reminder",
+  update_reminder: "updated your reminder",
+  delete_reminder: "removed the reminder",
+  log_interest: "noted the interest",
+  set_discovery_feedback: "recorded your feedback",
+  set_interest_weight: "saved your preference",
+  set_profile: "updated your profile",
+  save_plan: "updated your plan",
+  update_plan: "updated your plan",
+};
+
+function joinPhrases(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+  return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+/**
+ * Reply for a turn that ran out of wall-clock budget before the model could
+ * write one (Cloudflare cancels waitUntil work past ~30s — the 2026-12-28
+ * incident: a multi-intent turn was killed silently mid-round: no reply,
+ * no changes). Reports ONLY what the tool ops actually did — never claims
+ * work that did not happen (P5 honesty), never shows IDs (D9), no formulaic
+ * offers (suppression-safe).
+ */
+export function composeDeadlineReply(toolOps: ReadonlyArray<{ name: string; ok: boolean }>): string {
+  const mutations = toolOps.filter((o) => !READ_ONLY_PREFIXES.some((p) => o.name.startsWith(p)));
+  const done = [
+    ...new Set(mutations.filter((o) => o.ok).map((o) => MUTATION_PHRASES[o.name] ?? "applied your changes")),
+  ];
+  const anyFailed = mutations.some((o) => !o.ok);
+  if (done.length && anyFailed) {
+    return `Mostly done — ${joinPhrases(done)} — but I ran out of time before finishing everything. Send it again and I'll pick up the rest.`;
+  }
+  if (done.length) {
+    return `Done — ${joinPhrases(done)}. I took a little long on that one, so shout if anything looks off.`;
+  }
+  if (mutations.length) {
+    return "I tried those changes but ran out of time before they went through. Send it again and I'll retry them.";
+  }
+  return "That was a lot to take in at once, and I ran out of processing time before making any changes. Send it again in a moment and I'll get it done.";
+}

@@ -198,7 +198,7 @@ import {
   type PendingReminder,
 } from "./conversation";
 import { classifySocial, socialReply } from "./compose";
-import { CONVERSATION_RULES_TEXT, captureFollowUp, naturalizeReply } from "./naturalness";
+import { CONVERSATION_RULES_TEXT, captureFollowUp, composeDeadlineReply, naturalizeReply } from "./naturalness";
 import {
   buildCasualCandidates,
   buildCheckinMessage,
@@ -1114,6 +1114,14 @@ const TOOLS = [
 ] as unknown as unknown[];
 
 const MAX_TOOL_ROUNDS = 4;
+// ORBIT 6.0 hotfix (2026-12-28): Cloudflare cancels waitUntil work that runs
+// past ~30s wall after the response ("waitUntil() tasks did not complete
+// within the allowed time"). A multi-intent turn (pause commitment + schedule
+// edits) needs 3-4 LLM rounds on a slow free model and was killed silently
+// mid-round — no reply, no changes applied. Budget the whole turn so the
+// send path always fits inside the cap; callLLM enforces deadlineAt by
+// aborting the fetch at the deadline and refusing work that can't finish.
+const CHAT_TURN_BUDGET_MS = 26_000;
 const HISTORY_LIMIT = 24;          // messages kept per chat
 
 // Read-only web fetch (M6): public http(s) only, bounded size/time.
@@ -1771,7 +1779,15 @@ function llmDailyLimit(env: Env): number {
   return Number.isFinite(n) && n > 0 ? n : LLM_DAILY_DEFAULT;
 }
 
-async function callLLM(env: Env, messages: unknown[], tools?: unknown[], maxTokens = CHAT_MAX_TOKENS): Promise<ChatResp> {
+async function callLLM(
+  env: Env,
+  messages: unknown[],
+  tools?: unknown[],
+  maxTokens = CHAT_MAX_TOKENS,
+  /** Chat turns only: absolute ms epoch by which this call must finish, so
+   *  the reply is sent before Cloudflare cancels the waitUntil turn. */
+  deadlineAt?: number,
+): Promise<ChatResp> {
   // Try primary then fallback explicitly. OpenRouter's models[] routing only
   // covers HTTP errors — a reasoning model returning content=null (HTTP 200)
   // never triggers it, so we retry on the fallback ourselves.
@@ -1787,6 +1803,9 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[], maxToke
     let budget = maxTokens;
     let budgetRetried = false;
     for (;;) {
+      // Turn deadline: never start work that cannot finish (checked before
+      // the counter bump and before every retry/next-model attempt).
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt - 500) throw new Error("TURN_DEADLINE");
       const used = await dbTimeout(
         "llmCounter",
         env.DB
@@ -1803,20 +1822,31 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[], maxToke
         ...(tools ? { tools } : {}),
         max_tokens: budget,
       };
-      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(body),
-        // ORBIT 5.1 health fix: free-model endpoints occasionally hang for
-        // minutes. Without a timeout the waitUntil turn never settles, the
-        // isolate is terminated and the user sees NO reply at all (2026-12-15
-        // incident: 3 turns lost this way). A hung call now becomes a caught
-        // error with a visible reply instead of silence.
-        signal: AbortSignal.timeout(60_000),
-      });
+      // ORBIT 5.1 health fix: free-model endpoints occasionally hang for
+      // minutes. Without a timeout the waitUntil turn never settles, the
+      // isolate is terminated and the user sees NO reply at all (2026-12-15
+      // incident: 3 turns lost this way). A hung call now becomes a caught
+      // error with a visible reply instead of silence. ORBIT 6.0 hotfix:
+      // for chat turns the fetch aborts at the TURN deadline too — the old
+      // fixed 60s outlived the ~30s waitUntil cap, so Cloudflare killed the
+      // event first (2026-12-28 incident). The abort below is translated to
+      // TURN_DEADLINE so the caller can still reply.
+      const fetchTimeout = deadlineAt !== undefined ? Math.min(60_000, Math.max(1, deadlineAt - Date.now())) : 60_000;
+      let res: Response;
+      try {
+        res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(fetchTimeout),
+        });
+      } catch (e) {
+        if (deadlineAt !== undefined && Date.now() >= deadlineAt - 500) throw new Error("TURN_DEADLINE");
+        throw e;
+      }
       if (res.status === 429) throw new Error("QUOTA");
       if (!res.ok) {
         lastErr = new Error(`openrouter ${res.status} for ${model}: ${await res.text()}`);
@@ -1830,8 +1860,9 @@ async function callLLM(env: Env, messages: unknown[], tools?: unknown[], maxToke
         // emitting visible content (finish_reason=length, content="") — this
         // silently killed the discovery cron on 8 of 9 days in Dec 2026.
         // One doubling retry per model, then fall through to the fallback.
+        // Hotfix: only when the turn deadline can absorb the retry.
         const next = nextTokenBudget(finish, budget, budgetRetried);
-        if (next !== null) {
+        if (next !== null && (deadlineAt === undefined || Date.now() + 8_000 < deadlineAt)) {
           budgetRetried = true;
           budget = next;
           continue;
@@ -3658,9 +3689,12 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   let finalText = "";
   const toolOps: Array<{ name: string; ok: boolean }> = [];
   let clarifyPending: Pending | null = null;
+  // Hotfix: every round must fit inside the turn budget or the whole turn
+  // (reply included) gets cancelled by Cloudflare — see CHAT_TURN_BUDGET_MS.
+  const deadlineAt = nowMs + CHAT_TURN_BUDGET_MS;
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const resp = await callLLM(env, messages, TOOLS);
+      const resp = await callLLM(env, messages, TOOLS, CHAT_MAX_TOKENS, deadlineAt);
       const msg = resp.choices?.[0]?.message;
       if (!msg) throw new Error("empty response");
 
@@ -3877,6 +3911,15 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
         "Daily free-model quota is used up (OpenRouter free tier: 50 requests/day). It resets at 00:00 UTC — try again then.";
     } else if (e instanceof Error && e.message === "LLM_DAILY_LIMIT") {
       finalText = `Reached today's LLM budget (${llmDailyLimit(env)} requests). It resets at 00:00 UTC — deterministic commands (/plan, /mission, /stats, /today, /projects) still work until then.`;
+    } else if (e instanceof Error && e.message === "TURN_DEADLINE") {
+      // Hotfix: the turn budget elapsed — reply from what actually ran
+      // instead of going silent (Cloudflare would cancel the waitUntil).
+      console.log(
+        `chat turn deadline (${CHAT_TURN_BUDGET_MS}ms) — ops: ${
+          toolOps.map((o) => `${o.name}=${o.ok ? "ok" : "fail"}`).join(", ") || "none"
+        }`,
+      );
+      finalText = composeDeadlineReply(toolOps);
     } else {
       console.error("llm error", e);
       finalText = "Hit an error processing that — try again in a moment.";

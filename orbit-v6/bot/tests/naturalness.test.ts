@@ -12,6 +12,7 @@ import {
   CONVERSATION_RULES,
   CONVERSATION_RULES_TEXT,
   captureFollowUp,
+  composeDeadlineReply,
   naturalizeReply,
 } from "../src/naturalness";
 
@@ -152,5 +153,98 @@ describe("captureFollowUp (follow-up suppression)", () => {
     const natural = naturalizeReply(raw);
     expect(natural).toBe("Locked in.");
     expect(captureFollowUp(natural, NOW)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Turn-deadline fallback (hotfix 2026-12-28: waitUntil ~30s cancellation)
+// ---------------------------------------------------------------------------
+
+describe("composeDeadlineReply (turn-budget fallback)", () => {
+  it("reports only reads as 'no changes' — never claims work that didn't run", () => {
+    const r = composeDeadlineReply([
+      { name: "search_records", ok: true },
+      { name: "list_records", ok: true },
+      { name: "search_schedules", ok: true },
+    ]);
+    expect(r).toMatch(/before making any changes/);
+    expect(r).toMatch(/Send it again/);
+    expect(r).not.toMatch(/Done/);
+  });
+
+  it("names completed mutations in plain language (no tool names, no IDs)", () => {
+    const r = composeDeadlineReply([
+      { name: "search_schedules", ok: true },
+      { name: "update_record", ok: true },
+      { name: "update_schedule", ok: true },
+    ]);
+    expect(r).toMatch(/^Done — /);
+    expect(r).toContain("updated that record");
+    expect(r).toContain("updated your schedule");
+    expect(r).not.toMatch(/update_record|orbit-/);
+  });
+
+  it("dedupes repeated mutation phrases", () => {
+    const r = composeDeadlineReply([
+      { name: "save_record", ok: true },
+      { name: "save_record", ok: true },
+      { name: "save_record", ok: true },
+    ]);
+    expect(r.match(/saved your note/g)).toHaveLength(1);
+  });
+
+  it("partial failure says 'mostly' and asks to send again", () => {
+    const r = composeDeadlineReply([
+      { name: "update_schedule", ok: true },
+      { name: "update_record", ok: false },
+    ]);
+    expect(r).toMatch(/^Mostly done/);
+    expect(r).toMatch(/pick up the rest/);
+  });
+
+  it("all-mutation-failure never claims done", () => {
+    const r = composeDeadlineReply([{ name: "update_record", ok: false }]);
+    expect(r).not.toMatch(/Done/);
+    expect(r).toMatch(/retry/);
+  });
+
+  it("an empty op list still answers honestly", () => {
+    expect(composeDeadlineReply([])).toMatch(/ran out of processing time/);
+  });
+
+  it("the fallback survives naturalizeReply untouched (no stripping surprises)", () => {
+    for (const ops of [
+      [],
+      [{ name: "update_schedule", ok: true }],
+      [{ name: "save_record", ok: true }, { name: "delete_record", ok: false }],
+    ]) {
+      const r = composeDeadlineReply(ops);
+      expect(naturalizeReply(r)).toBe(r);
+      expect(captureFollowUp(r, NOW)).toBeNull(); // no question → no pending state
+    }
+  });
+});
+
+describe("turn-budget wiring (source contract)", () => {
+  const src = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+
+  it("CHAT_TURN_BUDGET_MS is under the ~30s waitUntil cancellation cap", () => {
+    const m = src.match(/const CHAT_TURN_BUDGET_MS = ([\d_]+)/);
+    expect(m, "CHAT_TURN_BUDGET_MS not found").toBeTruthy();
+    const ms = Number(m![1].replace(/_/g, ""));
+    expect(ms).toBeGreaterThan(15_000); // enough for at least one slow round
+    expect(ms).toBeLessThan(30_000); // must fit inside the cancellation cap
+  });
+
+  it("the chat loop passes the deadline into callLLM and handles TURN_DEADLINE", () => {
+    expect(src).toContain("callLLM(env, messages, TOOLS, CHAT_MAX_TOKENS, deadlineAt)");
+    expect(src).toContain('e.message === "TURN_DEADLINE"');
+    expect(src).toContain("composeDeadlineReply(toolOps)");
+  });
+
+  it("cron callers are unaffected (no deadline argument)", () => {
+    // Only the chat loop may pass deadlineAt; cron paths keep the old shape.
+    expect(src.match(/callLLM\(env,/g)!.length).toBeGreaterThanOrEqual(2);
+    expect(src).not.toContain("callLLM(env, messages, TOOLS, CRON_MAX_TOKENS, deadlineAt)");
   });
 });
