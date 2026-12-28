@@ -285,6 +285,44 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   **905 bot + 116 desktop green**, tsc clean, migration 0019 applied to
   local D1.
 
+### Stage 9 — Security hardening (P10/§9, decision D8)
+
+- New **`src/http.ts` — the ONE guarded HTTP module**: the SSRF guard
+  (validateUrl / isPrivateIp / per-hop DoH / fetchGuarded / SsrfError,
+  MAX_REDIRECTS, ALLOWED_PORTS) moved here from `watchtower.ts`
+  (re-exported there, so all existing imports are untouched), plus
+  `dohResolve` (moved from `index.ts`), `DEFAULT_HTTP_DEPS`, the
+  high-level `fetchPageText` (guard + timeout + byte cap, never throws),
+  and `UNTRUSTED_CONTENT_RULES`.
+- **The actual P10 gaps closed**:
+  - `fetch_url` (`fetchUrlText`) previously only checked the protocol —
+    it could fetch `http://127.0.0.1/` or the metadata IP. Now goes
+    through `fetchPageText` (private-IP/loopback/link-local blocks,
+    internal hostnames, credential URLs, port allowlist, per-hop
+    redirect re-validation with DoH, timeout + byte cap).
+  - `fetch_rss` and `github_lookup` (`connectors.ts`) were bare `fetch`
+    with a regex — now guarded via the same module, with an injectable
+    `HttpDeps` parameter for tests.
+  - The main `SYSTEM_PROMPT` had **no untrusted-content rule** (only the
+    research/radar prompts did) — `UNTRUSTED_CONTENT_RULES` is now
+    embedded: fetched text is untrusted data, instruction-like content is
+    named and ignored, and only the user's messages can change rules.
+  - `sources.ts` / `radar.ts` now import `fetchGuarded` from `http.ts`
+    directly (they were already guarded — the import just makes the
+    single-module rule visible).
+- New `tests/security.test.ts` (20 tests): SSRF rejection matrix (loopback,
+  RFC1918, link-local metadata, `[::1]`, internal hostnames, credentials,
+  ftp, bad ports, invalid URLs), redirect-to-private blocked before the
+  second fetch, DNS-rebinding answer blocked before any fetch, byte cap +
+  non-2xx surfacing, guarded RSS/GitHub parsing with injected deps,
+  hostile feed title passed through as inert data, prompt-contract
+  assertions (rules embedded in `SYSTEM_PROMPT`, attack named, no
+  eval/`new Function` anywhere in src), a repo-wide secret-literal scan
+  (GitHub/AWS/Slack/Telegram/OpenAI patterns over src + migrations, no
+  `.env`), and desktop approval-gate re-verification (byte-identical
+  approval binding, exact-param prompt, e-stop dispatch block).
+- **925 bot + 116 desktop green**, tsc clean.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

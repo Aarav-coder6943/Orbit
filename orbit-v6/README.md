@@ -64,7 +64,7 @@ responses, calibrated personality, proactive check-ins. See
 | 6.0-6 | Telegram quality: natural morning/evening briefings, overdue ageing, chunking | ✅ 2026-12-28 |
 | 6.0-7 | Natural interaction: conversational replies, no robotic reports, ID stripping | ✅ 2026-12-28 |
 | 6.0-8 | Watchtower incidents: one alert per incident, grouping, recovery notice (migration `0019`) | ✅ 2026-12-28 |
-| 6.0-9 | Security: shared SSRF guard, prompt-injection resistance suite | ⬜ planned |
+| 6.0-9 | Security: shared SSRF guard, prompt-injection resistance suite | ✅ 2026-12-28 |
 | 6.0-10 | Docs, changelog, backup export list, release gate (deploy needs approval) | ⬜ planned |
 
 Run tests: `cd bot && npm test` (660 unit tests) and `cd desktop && npm test` (116 agent tests).

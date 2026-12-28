@@ -2,6 +2,13 @@
 // external source and returns plain text. No writes, no auth secrets in code
 // (credentials, if any, come from Worker secrets). All are best-effort:
 // a failing connector degrades to an error string, never throws upward.
+//
+// ORBIT 6.0 Stage 9 (D8): every fetch goes through the shared guarded
+// http.ts module (SSRF: per-hop DoH, private-IP/port/credential blocks).
+// Returned text is UNTRUSTED DATA (see UNTRUSTED_CONTENT_RULES) — the
+// prompt, not the connector, decides it is never instructions.
+
+import { DEFAULT_HTTP_DEPS, fetchPageText, type HttpDeps } from "./http";
 
 export interface ConnectorResult {
   source: string;
@@ -26,12 +33,11 @@ export function stripHtml(html: string): string {
 }
 
 /** RSS/Atom feed → top `limit` entries as "- title (url)". */
-export async function fetchRss(url: string, limit = 8): Promise<ConnectorResult> {
-  if (!/^https?:\/\//i.test(url)) return { source: "rss", ok: false, text: "error: feed URL must be http(s)" };
+export async function fetchRss(url: string, limit = 8, deps: HttpDeps = DEFAULT_HTTP_DEPS): Promise<ConnectorResult> {
+  const page = await fetchPageText(url, { deps, headers: { "user-agent": "ORBIT/2.0 (read-only connector)" } });
+  if (!page.ok) return { source: "rss", ok: false, text: page.text };
   try {
-    const resp = await fetch(url, { headers: { "user-agent": "ORBIT/2.0 (read-only connector)" } });
-    if (!resp.ok) return { source: "rss", ok: false, text: `error: feed returned HTTP ${resp.status}` };
-    const xml = await resp.text();
+    const xml = page.text;
     // RSS <item> and Atom <entry> both handled with a loose match.
     const items = [...xml.matchAll(/<(item|entry)[\s\S]*?<\/\1>/gi)].map((m) => m[0]);
     if (!items.length) return { source: "rss", ok: false, text: "error: no items found (not a feed?)" };
@@ -53,15 +59,20 @@ export async function fetchRss(url: string, limit = 8): Promise<ConnectorResult>
 }
 
 /** GitHub public repo summary (no auth, read-only, rate-limited ~60/hr). */
-export async function githubLookup(repo: string): Promise<ConnectorResult> {
+export async function githubLookup(
+  repo: string,
+  deps: HttpDeps = DEFAULT_HTTP_DEPS,
+): Promise<ConnectorResult> {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { source: "github", ok: false, text: "error: repo must be owner/name" };
+  const page = await fetchPageText(`https://api.github.com/repos/${repo}`, {
+    deps,
+    headers: { accept: "application/vnd.github+json", "user-agent": "ORBIT/2.0" },
+  });
+  if (!page.ok) return { source: "github", ok: false, text: page.text };
   try {
-    const resp = await fetch(`https://api.github.com/repos/${repo}`, {
-      headers: { accept: "application/vnd.github+json", "user-agent": "ORBIT/2.0" },
-    });
-    if (resp.status === 404) return { source: "github", ok: false, text: `error: ${repo} not found` };
-    if (!resp.ok) return { source: "github", ok: false, text: `error: GitHub returned HTTP ${resp.status}` };
-    const r = (await resp.json()) as {
+    if (page.status === 404) return { source: "github", ok: false, text: `error: ${repo} not found` };
+    if (!page.ok) return { source: "github", ok: false, text: `error: GitHub returned HTTP ${page.status ?? 500}` };
+    const r = JSON.parse(page.text) as {
       full_name: string;
       description: string | null;
       stargazers_count: number;

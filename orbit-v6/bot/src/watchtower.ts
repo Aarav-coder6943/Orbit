@@ -12,6 +12,23 @@
 
 // ---------- Types ----------
 
+// ORBIT 6.0 Stage 9 (decision D8): the SSRF guard moved to the shared
+// http.ts module — every outbound fetch (watchtower, fetch_url, fetch_rss,
+// sources, radar) now goes through ONE guard. Re-exported here so all
+// existing imports keep working.
+import { fetchGuarded, type HttpDeps } from "./http";
+export { fetchGuarded };
+export type { HttpDeps };
+export {
+  ALLOWED_PORTS,
+  MAX_REDIRECTS,
+  SsrfError,
+  isBlockedHostname,
+  isIpLiteral,
+  isPrivateIp,
+  validateUrl,
+} from "./http";
+
 export type MonitorType = "url" | "price" | "github";
 
 export interface MonitorConfig {
@@ -37,141 +54,16 @@ export type CheckOutcome =
   | { kind: "changed"; hash: string; state: Record<string, unknown>; detail: string; announce: boolean }
   | { kind: "error"; detail: string; announce: boolean };
 
-export interface CheckDeps {
-  fetchFn: typeof fetch;
-  dohResolve: (host: string) => Promise<string[]>;
+export interface CheckDeps extends HttpDeps {
   /** Stage 8: repo-scoped token for api.github.com (auth'd quota is per
    *  token, not the shared unauthenticated 60/hr — the 403 root cause). */
   githubToken?: string;
 }
 
 export const DEFAULT_COOLDOWN_M = 60;
-export const MAX_REDIRECTS = 5;
-export const ALLOWED_PORTS = new Set(["80", "443", "8080", "8443", ""]);
 
-// ---------- SSRF guard ----------
-
-export class SsrfError extends Error {}
-
-/** True for IPv4/IPv6 literals in private, loopback, link-local, CGNAT,
- *  unspecified, multicast or ULA ranges — the T5 blocklist. */
-export function isPrivateIp(ip: string): boolean {
-  const v = ip.trim().toLowerCase();
-  // IPv4-mapped / dotted forms inside IPv6 (::ffff:127.0.0.1)
-  const mapped = v.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (mapped) return isPrivateIpv4(mapped[1]);
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(v)) return isPrivateIpv4(v);
-  if (!v.includes(":")) return false; // not an IP literal at all
-  // IPv6
-  if (v === "::" || v === "::1") return true; // unspecified + loopback
-  if (v.startsWith("fe8") || v.startsWith("fe9") || v.startsWith("fea") || v.startsWith("feb")) return true; // link-local fe80::/10
-  if (/^f[cd]/.test(v)) return true; // ULA fc00::/7
-  if (v.startsWith("ff")) return true; // multicast
-  if (v.startsWith("64:ff9b")) return true; // NAT64 (can map to private v4)
-  if (v.startsWith("2001:db8")) return true; // documentation
-  if (v.startsWith("100:")) return true; // discard/IPv4-translatable edge
-  return false;
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  const [a, b] = ip.split(".").map(Number);
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10/8
-  if (a === 127) return true; // loopback
-  if (a === 169 && b === 254) return true; // link-local incl. metadata 169.254.169.254
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
-  if (a === 192 && b === 168) return true; // 192.168/16
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
-  if (a === 192 && b === 0) return true; // 192.0.0/24 + 192.0.2/24 (doc)
-  if (a >= 224) return true; // multicast + reserved + broadcast
-  return false;
-}
-
-const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".lan", ".home", ".intranet"];
-const BLOCKED_HOSTS = new Set(["localhost", "metadata", "metadata.google.internal"]);
-
-export function isBlockedHostname(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/\.$/, "");
-  if (BLOCKED_HOSTS.has(h)) return true;
-  return BLOCKED_HOST_SUFFIXES.some((s) => h.endsWith(s));
-}
-
-export function isIpLiteral(host: string): boolean {
-  const h = host.replace(/^\[|\]$/g, ""); // [::1] form
-  return /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":");
-}
-
-/**
- * Validate a monitor/redirect target: scheme, no credentials, blocked
- * hostnames, private IP literals, allowed ports. Returns a parsed URL.
- */
-export function validateUrl(raw: string): { ok: true; url: URL } | { ok: false; error: string } {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return { ok: false, error: `not a valid URL: ${raw.slice(0, 100)}` };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { ok: false, error: `only http/https allowed (got ${url.protocol})` };
-  }
-  if (url.username || url.password) {
-    return { ok: false, error: "URLs with embedded credentials are not allowed" };
-  }
-  if (!ALLOWED_PORTS.has(url.port)) {
-    return { ok: false, error: `port ${url.port} not allowed (80/443/8080/8443 only)` };
-  }
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (isBlockedHostname(host)) {
-    return { ok: false, error: `hostname '${host}' is blocked (internal target)` };
-  }
-  if (isIpLiteral(host) && isPrivateIp(host)) {
-    return { ok: false, error: `address ${host} is in a private/reserved range` };
-  }
-  return { ok: true, url };
-}
-
-/**
- * Fetch with the SSRF guard applied BEFORE the request and after EVERY
- * redirect hop (T5): each hop re-runs validateUrl + DoH resolution.
- * Max MAX_REDIRECTS hops. Non-2xx after the final hop is returned as-is
- * (adapters decide what a status means).
- */
-export async function fetchGuarded(
-  rawUrl: string,
-  deps: CheckDeps,
-  init: RequestInit = {},
-): Promise<{ res: Response; finalUrl: string }> {
-  let current = rawUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const v = validateUrl(current);
-    if (!v.ok) throw new SsrfError(v.error);
-    const host = v.url.hostname.replace(/^\[|\]$/g, "");
-    if (!isIpLiteral(host)) {
-      // Hostname: every DNS answer must be public (anti-rebinding depth).
-      const addrs = await deps.dohResolve(host);
-      if (!addrs.length) throw new SsrfError(`no DNS records for ${host}`);
-      const bad = addrs.find((a) => isPrivateIp(a));
-      if (bad) throw new SsrfError(`hostname ${host} resolves to private address ${bad}`);
-    }
-    const res = await deps.fetchFn(v.url.toString(), { ...init, redirect: "manual" });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      void res.body?.cancel?.().catch(() => {});
-      if (!loc) throw new SsrfError(`redirect without Location header (hop ${hop + 1})`);
-      let next: string;
-      try {
-        next = new URL(loc, v.url).toString();
-      } catch {
-        throw new SsrfError(`invalid redirect target: ${loc.slice(0, 120)}`);
-      }
-      current = next;
-      continue;
-    }
-    return { res, finalUrl: v.url.toString() };
-  }
-  throw new SsrfError(`too many redirects (> ${MAX_REDIRECTS})`);
-}
+// (SSRF guard — validateUrl / isPrivateIp / fetchGuarded / … — moved to
+//  src/http.ts in Stage 9 and re-exported at the top of this file.)
 
 // ---------- Content parsing ----------
 

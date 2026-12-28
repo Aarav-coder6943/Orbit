@@ -16,7 +16,7 @@
 // fields under a strict unknown-unless-stated rule; parse failure degrades
 // to all-unknown rather than guessing.
 
-import { fetchGuarded } from "./watchtower";
+import { fetchGuarded } from "./http";
 import { CONNECTORS, rssConnector, stripHtml, type ConnectorContext, type SourceItem } from "./sources";
 import { titleTokens } from "./research";
 

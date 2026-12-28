@@ -262,6 +262,9 @@ import {
   type DiagRow,
   type PendingWatchAlert,
 } from "./watchtower";
+// ORBIT 6.0 Stage 9 (D8): the ONE guarded HTTP module + the standing
+// untrusted-content prompt rule for fetched text.
+import { UNTRUSTED_CONTENT_RULES, dohResolve, fetchPageText } from "./http";
 import {
   AUTO_TIMEOUT_MS,
   buildWorkflowDispatch,
@@ -388,6 +391,7 @@ Behavior:
   report how a past decision turned out, call resolve_decision.
 - Connectors: fetch_rss for feed reading, github_lookup for repos, fetch_url
   for any page. All read-only.
+${UNTRUSTED_CONTENT_RULES.join("\n")}
 - Never repeat a save for the same content; check first when unsure.
 
 Day planning (adaptive planner):
@@ -1117,33 +1121,20 @@ const FETCH_MAX_BYTES = 100_000;
 const FETCH_TIMEOUT_MS = 8_000;
 
 async function fetchUrlText(rawUrl: string): Promise<string> {
-  let u: URL;
-  try {
-    u = new URL(rawUrl);
-  } catch {
-    return "error: invalid url";
-  }
-  if (u.protocol !== "https:" && u.protocol !== "http:") return "error: only http(s) urls allowed";
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(u.toString(), { signal: ctrl.signal, redirect: "follow" });
-    if (!res.ok) return `error: HTTP ${res.status}`;
-    const text = (await res.text()).slice(0, FETCH_MAX_BYTES);
-    // Strip tags crudely for readability; the LLM only needs the words.
-    const plain = text
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    return plain.slice(0, 6000) || "(empty page)";
-  } catch (e) {
-    return `error: ${e instanceof Error ? e.message : String(e)}`;
-  } finally {
-    clearTimeout(timer);
-  }
+  // ORBIT 6.0 Stage 9 (D8): the LLM's own page fetch now goes through the
+  // shared SSRF guard (per-hop DoH, private-IP/port/credential blocks) —
+  // previously it only checked the protocol.
+  const page = await fetchPageText(rawUrl, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: FETCH_MAX_BYTES });
+  if (!page.ok) return page.text;
+  // Strip tags crudely for readability; the LLM only needs the words.
+  const plain = page.text
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.slice(0, 6000) || "(empty page)";
 }
 
 // ---------- Telegram helpers ----------
@@ -4469,25 +4460,9 @@ interface MonitorRow {
   recovery_notified: number;
 }
 
-/** DNS-over-HTTPS (Cloudflare) — every A/AAAA answer must be public (T5). */
-async function dohResolve(host: string): Promise<string[]> {
-  const query = async (type: "A" | "AAAA"): Promise<string[]> => {
-    const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`, {
-      headers: { accept: "application/dns-json" },
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!res.ok) throw new Error(`DoH HTTP ${res.status}`);
-    const body = (await res.json()) as { Answer?: Array<{ type: number; data: string }> };
-    return (body.Answer ?? [])
-      .filter((a) => (type === "A" ? a.type === 1 : a.type === 28))
-      .map((a) => a.data);
-  };
-  const [a, aaaa] = await Promise.all([query("A"), query("AAAA")]);
-  return [...a, ...aaaa];
-}
-
 // NOTE: must wrap fetch — passing the bare `fetch` reference breaks its
 // `this` binding in the Workers runtime ("Illegal invocation").
+// ORBIT 6.0 Stage 9: dohResolve now comes from the shared http.ts.
 const WATCH_DEPS: CheckDeps = {
   fetchFn: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init),
   dohResolve,

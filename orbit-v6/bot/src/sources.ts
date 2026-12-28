@@ -6,11 +6,12 @@
 // with the ORIGINAL url/title/publishedAt exactly as the source provided
 // (null date = source gave none — never invented, P2).
 //
-// All requests go through watchtower's fetchGuarded (SSRF + per-hop DoH),
+// All requests go through http.ts's fetchGuarded (SSRF + per-hop DoH),
 // and every call spends from the caller's RateBudget (P8). A connector
 // failure is thrown; the runner records it and continues.
 
-import { fetchGuarded, type CheckDeps } from "./watchtower";
+import { fetchGuarded } from "./http";
+import { type CheckDeps } from "./watchtower";
 import type { RateBudget } from "./research";
 
 export interface SourceItem {
