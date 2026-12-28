@@ -28,6 +28,7 @@ export interface MonitorInput {
   last_alert_at: string | null;
   now: number;
   fail_streak?: number; // consecutive failures BEFORE this check
+  incident_alerted_at?: string | null; // Stage 8: one alert per incident (D7)
 }
 
 export type CheckOutcome =
@@ -39,6 +40,9 @@ export type CheckOutcome =
 export interface CheckDeps {
   fetchFn: typeof fetch;
   dohResolve: (host: string) => Promise<string[]>;
+  /** Stage 8: repo-scoped token for api.github.com (auth'd quota is per
+   *  token, not the shared unauthenticated 60/hr — the 403 root cause). */
+  githubToken?: string;
 }
 
 export const DEFAULT_COOLDOWN_M = 60;
@@ -288,15 +292,30 @@ export async function fetchGithubState(
     mode === "commit"
       ? `https://api.github.com/repos/${slug}/commits?per_page=1`
       : `https://api.github.com/repos/${slug}/releases/latest`;
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "orbit-watchtower",
+    "x-github-api-version": "2022-11-28",
+  };
+  // Stage 8 (root-cause fix): authenticate when the token exists — the
+  // shared unauthenticated 60 req/hr quota is what produced the 403s.
+  if (deps.githubToken) headers.authorization = `Bearer ${deps.githubToken}`;
   const res = await deps.fetchFn(url, {
-    headers: {
-      accept: "application/vnd.github+json",
-      "user-agent": "orbit-watchtower",
-      "x-github-api-version": "2022-11-28",
-    },
+    headers,
     signal: AbortSignal.timeout(15_000),
   });
   if (res.status === 404) throw new Error(mode === "release" ? "repo has no releases" : "repo not found or empty");
+  // Stage 8 (D7): 429, or 403 with the ratelimit exhausted, is a RATE
+  // LIMIT — thrown with a canonical prefix so classifyWatchError keeps it
+  // log-only (never an incident, never alerts). A 403 without exhausted
+  // quota is a real auth/permission failure and stays an incident.
+  const remaining = res.headers.get("x-ratelimit-remaining");
+  const retryAfter = res.headers.get("retry-after");
+  if (res.status === 429 || (res.status === 403 && (remaining === "0" || retryAfter !== null))) {
+    const reset = res.headers.get("x-ratelimit-reset");
+    const resetAt = reset && Number.isFinite(Number(reset)) ? new Date(Number(reset) * 1000).toISOString() : null;
+    throw new Error(`rate_limited: GitHub API HTTP ${res.status}${resetAt ? `, resets ${resetAt}` : ""}`);
+  }
   if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
   const body = (await res.json()) as Record<string, unknown>;
   if (mode === "commit") {
@@ -379,10 +398,202 @@ export async function runMonitorCheck(input: MonitorInput, deps: CheckDeps): Pro
     const announce = cooldownOk(input.last_alert_at, input.now, cooldownMs);
     return { kind: "changed", hash, state: { chars: text.length }, detail, announce };
   } catch (e) {
-    const detail = e instanceof Error ? e.message : String(e);
-    const announce = shouldAnnounceFailure(input, cooldownMs);
-    return { kind: "error", detail: detail.slice(0, 300), announce };
+    const detail = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+    // Stage 8 (D7): rate limits are log-only; a real incident alerts EXACTLY
+    // once (streak ≥ 2 with no incident alert yet — recurrences are recorded
+    // in watch_runs only). shouldAnnounceFailure stays as the 6h spacing
+    // floor underneath, so nothing from T12 is replaced, only narrowed.
+    const announce =
+      shouldOpenIncident({
+        failStreak: (input.fail_streak ?? 0) + 1,
+        incidentAlertedAt: input.incident_alerted_at ?? null,
+        detail,
+      }) && shouldAnnounceFailure(input, cooldownMs);
+    return { kind: "error", detail, announce };
   }
+}
+
+// ---------- Incidents (ORBIT 6.0 Stage 8, P7 / decision D7) ----------
+
+export type IncidentState = "ok" | "failing" | "rate_limited";
+
+/** Canonical rate-limit detail prefix thrown by fetchGithubState. */
+export const RATE_LIMIT_PREFIX = "rate_limited:";
+
+/**
+ * Rate limit vs real failure. 429 always counts; a detail carrying the
+ * canonical prefix (GitHub 403 with x-ratelimit-remaining: 0) counts;
+ * anything else — including a plain 403 — is a real incident needing
+ * intervention (P7: rate limits never alert, real failures must).
+ */
+export function classifyWatchError(detail: string): "rate_limited" | "incident" {
+  if (detail.startsWith(RATE_LIMIT_PREFIX)) return "rate_limited";
+  if (/\bHTTP 429\b/.test(detail)) return "rate_limited";
+  return "incident";
+}
+
+export interface IncidentGateInput {
+  failStreak: number; // INCLUDING this failure
+  incidentAlertedAt: string | null;
+  detail: string;
+}
+
+/** Exactly one alert per incident: open only from the 2nd consecutive
+ *  failure and only while no incident alert has gone out yet. */
+export function shouldOpenIncident(i: IncidentGateInput): boolean {
+  if (classifyWatchError(i.detail) === "rate_limited") return false;
+  if (i.failStreak < 2) return false;
+  return !i.incidentAlertedAt;
+}
+
+/** What incident_state becomes after this failure. A rate limit during an
+ *  open incident keeps it open (recovery must still be announced); a rate
+ *  limit outside one is log-only state, never 'failing'. */
+export function failureStateAfter(current: IncidentState, detail: string): IncidentState {
+  if (classifyWatchError(detail) === "rate_limited") return current === "failing" ? "failing" : "rate_limited";
+  return "failing";
+}
+
+export interface RecoveryInput {
+  current: IncidentState;
+  alertedAt: string | null;
+  recoveryNotified: boolean;
+}
+
+export interface RecoveryDecision {
+  notify: boolean; // exactly one recovery notice per announced incident
+  state: IncidentState;
+}
+
+/** A successful check always returns state to 'ok'; the single recovery
+ *  notice fires only for an incident that actually alerted (D7). Blips and
+ *  rate limits recover silently. */
+export function decideRecovery(i: RecoveryInput): RecoveryDecision {
+  const notify = i.current === "failing" && !!i.alertedAt && !i.recoveryNotified;
+  return { notify, state: "ok" };
+}
+
+// ---------- Sweep grouping (D7: one message per sweep-level failure) ----------
+
+export interface PendingWatchAlert {
+  id: string;
+  type: MonitorType;
+  target: string;
+  kind: "changed" | "error" | "recovery";
+  text: string;
+}
+
+/** From this many same-kind notifications in ONE sweep, collapse into a
+ *  single grouped message (an outage must not produce N near-identical
+ *  alerts). Changed alerts never group — each one is distinct content. */
+export const SWEEP_GROUP_MIN = 3;
+
+function groupSweepMessage(kind: "error" | "recovery", items: PendingWatchAlert[]): string {
+  const head =
+    kind === "error"
+      ? `⚠️ ORBIT Watch sweep — ${items.length} monitors failing in one pass (likely a shared cause):`
+      : `✅ ORBIT Watch sweep — ${items.length} monitors recovered together:`;
+  const lines = items.map((p) => `- ${p.id} · ${p.type} · ${p.target}`);
+  const tail =
+    kind === "error"
+      ? "\n\nChecks continue on schedule — alerting only is grouped here. Detail: /watch diag"
+      : "\n\nAll clear.";
+  return [head, ...lines, tail].join("\n");
+}
+
+/**
+ * Compose the messages a sweep actually sends: changed alerts always
+ * individually; error/recovery notifications collapse into one grouped
+ * message at SWEEP_GROUP_MIN or more, otherwise pass through.
+ */
+export function composeSweepAlerts(pending: PendingWatchAlert[]): string[] {
+  const changed = pending.filter((p) => p.kind === "changed");
+  const errors = pending.filter((p) => p.kind === "error");
+  const recoveries = pending.filter((p) => p.kind === "recovery");
+  const out: string[] = changed.map((p) => p.text);
+  out.push(
+    ...(errors.length >= SWEEP_GROUP_MIN
+      ? [groupSweepMessage("error", errors)]
+      : errors.map((p) => p.text)),
+  );
+  out.push(
+    ...(recoveries.length >= SWEEP_GROUP_MIN
+      ? [groupSweepMessage("recovery", recoveries)]
+      : recoveries.map((p) => p.text)),
+  );
+  return out;
+}
+
+// ---------- Recovery notice & diagnostics formatting ----------
+
+export function formatRecoveryNotice(
+  m: { id: string; type: MonitorType; target: string },
+  lastError: string | null,
+): string {
+  const lines = [
+    `✅ ORBIT Watch · ${m.id}`,
+    `Back up — the ${m.type} monitor is checking again.`,
+    m.target,
+  ];
+  if (lastError) lines.push(`It was failing: ${lastError}`);
+  return lines.join("\n");
+}
+
+export interface DiagRow {
+  id: string;
+  type: MonitorType;
+  target: string;
+  status: string;
+  incident_state: string;
+  fail_streak: number;
+  last_error_detail: string | null;
+  incident_alerted_at: string | null;
+  recovery_notified: number;
+  last_check_at: string | null;
+  last_alert_at: string | null;
+}
+
+function agoIso(iso: string | null, now: number): string {
+  if (!iso) return "never";
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return iso;
+  const mins = Math.round((now - t) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.round(hrs / 24)}d ago`;
+}
+
+/**
+ * /watch diag — the P7 diagnostic: incident state, streak, last error,
+ * when the one incident alert went out, recovery status, check recency.
+ * States plainly that checks are never disabled (only alerting throttles).
+ */
+export function formatWatchDiag(rows: DiagRow[], now: number): string {
+  if (!rows.length) return "No monitors — create one with /watch url <page-url> (or /watch gh <owner/repo>).";
+  const lines = [
+    `Watch diagnostics — ${rows.length} monitor${rows.length === 1 ? "" : "s"}`,
+    "Checks always run on schedule; only alerting is throttled (one alert per incident, one recovery notice).",
+    "",
+  ];
+  for (const r of rows) {
+    lines.push(`${r.id} · ${r.type} · ${r.target}`);
+    const state =
+      r.incident_state === "failing"
+        ? r.incident_alerted_at
+          ? `failing — incident open, one alert sent ${agoIso(r.incident_alerted_at, now)}`
+          : `failing — ${r.fail_streak} run(s), no alert yet (blips stay silent)`
+        : r.incident_state === "rate_limited"
+          ? "rate_limited — log-only, never alerts, never an incident"
+          : "ok";
+    lines.push(`  state: ${state}`);
+    if (r.last_error_detail) lines.push(`  last error: ${r.last_error_detail}`);
+    if (r.recovery_notified) lines.push("  recovery notice: sent");
+    lines.push(`  last check: ${agoIso(r.last_check_at, now)} · last alert: ${agoIso(r.last_alert_at, now)} · status: ${r.status}`);
+    lines.push("");
+  }
+  return lines.join("\n").trimEnd();
 }
 
 function cooldownOk(lastAlertAt: string | null, now: number, cooldownMs: number): boolean {
@@ -472,6 +683,7 @@ export type WatchCmd =
   | { cmd: "resume"; id: string }
   | { cmd: "del"; id: string }
   | { cmd: "set"; id: string; cooldown_m?: number; every?: number }
+  | { cmd: "diag"; id?: string }
   | { cmd: "error"; error: string };
 
 const ID_RE = /^orbit-mon-\d{4,}$/;
@@ -508,6 +720,11 @@ export function parseWatchCommand(text: string): WatchCmd {
   if (["test", "pause", "resume", "del"].includes(sub)) {
     if (!ID_RE.test(arg)) return { cmd: "error", error: `usage: /watch ${sub} <monitor-id> (see /watch list)` };
     return { cmd: sub as "test" | "pause" | "resume" | "del", id: arg };
+  }
+
+  if (sub === "diag") {
+    if (arg && !ID_RE.test(arg)) return { cmd: "error", error: "usage: /watch diag [monitor-id]" };
+    return { cmd: "diag", id: arg || undefined };
   }
 
   if (sub === "set") {

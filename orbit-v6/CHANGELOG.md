@@ -245,6 +245,46 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   lists, polish passthrough, byte-identical ordinary replies),
   suppression cases — **867 bot + 116 desktop green**, tsc clean.
 
+### Stage 8 — Watchtower incidents (P7/§8, decision D7)
+
+- Migration `0019_watchtower_incidents` (additive): `incident_state`
+  (`ok | failing | rate_limited`), `incident_alerted_at`,
+  `last_error_detail`, `recovery_notified` on `monitors`. These throttle
+  ALERTING only — checks never stop.
+- **Root-cause fix for the 403 loop**: `fetchGithubState` now sends the
+  `GITHUB_TOKEN` (`Authorization: Bearer …`) when configured — the shared
+  unauthenticated 60 req/hr GitHub quota was the source of the repeated
+  403s. `CheckDeps.githubToken` + `watchDeps(env)` wiring.
+- **Rate limits are never incidents**: 429, or 403 with
+  `x-ratelimit-remaining: 0`/`retry-after`, throws the canonical
+  `rate_limited:` detail (`classifyWatchError`) → state
+  `rate_limited`, log-only, zero alerts. A plain 403 without exhausted
+  quota stays a real incident.
+- **One alert per incident** (`shouldOpenIncident`): alerts only from the
+  2nd consecutive failure while `incident_alerted_at` is NULL; every
+  recurrence of an announced incident updates state/detail + `watch_runs`
+  but never re-alerts (the exact `orbit-mon-0002` 15×-repeat fix). The
+  T12 6h spacing floor (`shouldAnnounceFailure`) still applies underneath.
+- **One recovery notice** (`decideRecovery`): a successful check returns
+  state to `ok`, clears `incident_alerted_at`, and sends exactly one
+  `formatRecoveryNotice` for an announced incident (with the prior
+  failure reason). Blips and rate limits recover silently.
+- **Grouped sweep failures** (`composeSweepAlerts`,
+  `SWEEP_GROUP_MIN = 3`): the cron sweep now persists+decides with
+  `send: false` and delivers afterwards — 3+ same-kind error/recovery
+  notifications in one pass collapse into a single grouped message
+  (IDs internal, states "checks continue on schedule"); changed alerts
+  never group.
+- **`/watch diag [id]`** diagnostic (`formatWatchDiag`): incident state,
+  streak, last error, when the one alert went out, recovery status, check
+  recency — and states plainly that monitoring is never disabled.
+- 38 new tests (`tests/incidents.test.ts`): auth header present/absent,
+  rate-limit vs real-403 classification, incident gates, recovery
+  decisions, grouping thresholds, diag formatting, `diag` parsing, plus
+  end-to-end announce-gate cases through `runMonitorCheck` —
+  **905 bot + 116 desktop green**, tsc clean, migration 0019 applied to
+  local D1.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

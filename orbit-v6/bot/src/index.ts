@@ -247,6 +247,11 @@ import {
   parseWatchCommand,
   formatWatchAlert,
   formatWatchList,
+  formatRecoveryNotice,
+  formatWatchDiag,
+  composeSweepAlerts,
+  decideRecovery,
+  failureStateAfter,
   validateUrl,
   DEFAULT_COOLDOWN_M,
   type MonitorConfig,
@@ -254,6 +259,8 @@ import {
   type CheckDeps,
   type CheckOutcome,
   type WatchListRow,
+  type DiagRow,
+  type PendingWatchAlert,
 } from "./watchtower";
 import {
   AUTO_TIMEOUT_MS,
@@ -3167,7 +3174,9 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
           "Manage:\n" +
           "  /watch list · /watch test <id> · /watch pause|resume <id> · /watch del <id>\n" +
           "  /watch set <id> cooldown=<m> every=<m>   (cooldown default 60m, every min 15m)\n" +
-          "First check records a baseline silently; alerts start on the first real change.",
+          "  /watch diag [id]                         (incident state, last error, recovery)\n" +
+          "First check records a baseline silently; alerts start on the first real change.\n" +
+          "One alert per incident, then log-only until it recovers (one recovery notice).",
       );
       return;
     }
@@ -3219,7 +3228,7 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
         await sendText(env, chatId, `No monitor ${cmd.id} — see /watch list.`);
         return;
       }
-      const res = await runOneMonitorCheck(env, m, Date.now(), WATCH_DEPS);
+      const res = await runOneMonitorCheck(env, m, Date.now(), watchDeps(env));
       await sendText(env, chatId, `test ${m.id}: ${res.report}`);
       return;
     }
@@ -3286,6 +3295,21 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
         .run();
       await audit(env, `telegram:${userId}`, "watch_set", undefined, cmd.id, changes.join(" "));
       await sendText(env, chatId, `Updated ${cmd.id}: ${changes.join(", ")}.`);
+      return;
+    }
+    if (cmd.cmd === "diag") {
+      // Stage 8 (P7): the diagnostic — incident state, streak, last error,
+      // when the one incident alert went out, recovery status. States
+      // plainly that checks are never disabled (only alerting throttles).
+      const rows = await env.DB
+        .prepare(
+          cmd.id
+            ? "SELECT id, type, target, status, incident_state, fail_streak, last_error_detail, incident_alerted_at, recovery_notified, last_check_at, last_alert_at FROM monitors WHERE id = ?"
+            : "SELECT id, type, target, status, incident_state, fail_streak, last_error_detail, incident_alerted_at, recovery_notified, last_check_at, last_alert_at FROM monitors ORDER BY created_at DESC LIMIT 20",
+        )
+        .bind(...(cmd.id ? [cmd.id] : []))
+        .all<DiagRow>();
+      await sendText(env, chatId, formatWatchDiag(rows.results ?? [], Date.now()));
       return;
     }
     // cmd.cmd === "error"
@@ -4437,6 +4461,12 @@ interface MonitorRow {
   last_alert_at: string | null;
   last_check_at: string | null;
   fail_streak: number;
+  // Stage 8 (migration 0019): incident state — alerting throttle only;
+  // checks never stop (D7).
+  incident_state: string;
+  incident_alerted_at: string | null;
+  last_error_detail: string | null;
+  recovery_notified: number;
 }
 
 /** DNS-over-HTTPS (Cloudflare) — every A/AAAA answer must be public (T5). */
@@ -4463,6 +4493,12 @@ const WATCH_DEPS: CheckDeps = {
   dohResolve,
 };
 
+/** Watchtower deps + the repo-scoped GitHub token (Stage 8 root cause:
+ *  unauthenticated api.github.com = the shared 60 req/hr quota → 403s). */
+function watchDeps(env: Env): CheckDeps {
+  return env.GITHUB_TOKEN ? { ...WATCH_DEPS, githubToken: env.GITHUB_TOKEN } : WATCH_DEPS;
+}
+
 function buildWatchReport(outcome: CheckOutcome, announced: boolean, config: MonitorConfig): string {
   switch (outcome.kind) {
     case "baseline":
@@ -4482,15 +4518,21 @@ function buildWatchReport(outcome: CheckOutcome, announced: boolean, config: Mon
 
 /**
  * Run ONE monitor check end-to-end: decide (pure), persist state per the
- * dedup/cooldown rules, record the run, send the alert if announced.
- * Used by both the cron sweep and `/watch test`.
+ * dedup/cooldown rules INCLUDING the Stage 8 incident columns, record the
+ * run, and produce any notifications. Used by both the cron sweep and
+ * `/watch test`.
+ *
+ * opts.send=false persists and decides but returns the alert texts instead
+ * of sending them — the sweep then groups them (D7) before delivery.
  */
 async function runOneMonitorCheck(
   env: Env,
   m: MonitorRow,
   now: number,
   deps: CheckDeps,
-): Promise<{ outcome: CheckOutcome; announced: boolean; report: string }> {
+  opts: { send?: boolean } = {},
+): Promise<{ outcome: CheckOutcome; announced: boolean; report: string; alerts: PendingWatchAlert[] }> {
+  const send = opts.send !== false;
   let config: MonitorConfig = {};
   try {
     config = JSON.parse(m.config_json || "{}") as MonitorConfig;
@@ -4504,55 +4546,94 @@ async function runOneMonitorCheck(
       last_alert_at: m.last_alert_at,
       now,
       fail_streak: m.fail_streak,
+      incident_alerted_at: m.incident_alerted_at,
     },
     deps,
   );
   const iso = new Date(now).toISOString();
+  const incidentState = (m.incident_state ?? "ok") as "ok" | "failing" | "rate_limited";
+  const alerts: PendingWatchAlert[] = [];
   let announced = false;
+  let recoveryNotified = !!m.recovery_notified;
+
+  // Success paths return incident_state to 'ok' and may fire the SINGLE
+  // recovery notice for an announced incident (D7). Blips and rate limits
+  // recover silently. incident_alerted_at clears so a future incident can
+  // open its own one-shot alert.
+  const recovery = decideRecovery({
+    current: incidentState,
+    alertedAt: m.incident_alerted_at,
+    recoveryNotified: !!m.recovery_notified,
+  });
+  if (recovery.notify) recoveryNotified = true;
+  const successCols = ", incident_state = 'ok', incident_alerted_at = NULL, recovery_notified = ?";
+  const successVal = recoveryNotified ? 1 : 0;
 
   if (outcome.kind === "baseline") {
     await env.DB
-      .prepare("UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
-      .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, m.id)
+      .prepare(
+        `UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, fail_streak = 0${successCols}, updated_at = ? WHERE id = ?`,
+      )
+      .bind(outcome.hash, JSON.stringify(outcome.state), iso, successVal, iso, m.id)
       .run();
   } else if (outcome.kind === "unchanged") {
     await env.DB
-      .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
-      .bind(iso, iso, m.id)
+      .prepare(`UPDATE monitors SET last_check_at = ?, fail_streak = 0${successCols}, updated_at = ? WHERE id = ?`)
+      .bind(iso, successVal, iso, m.id)
       .run();
   } else if (outcome.kind === "changed") {
     if (outcome.announce) {
       await env.DB
         .prepare(
-          "UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, last_alert_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?",
+          `UPDATE monitors SET last_hash = ?, last_state_json = ?, last_check_at = ?, last_alert_at = ?, fail_streak = 0${successCols}, updated_at = ? WHERE id = ?`,
         )
-        .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, iso, m.id)
+        .bind(outcome.hash, JSON.stringify(outcome.state), iso, iso, successVal, iso, m.id)
         .run();
       announced = true;
-      await sendText(env, m.chat_id, formatWatchAlert(m, "changed", outcome.detail));
+      const text = formatWatchAlert(m, "changed", outcome.detail);
+      alerts.push({ id: m.id, type: m.type, target: m.target, kind: "changed", text });
+      if (send) await sendText(env, m.chat_id, text);
     } else {
       // Keep the OLD hash: the change must still be detectable after the
       // cooldown expires (otherwise a suppressed change is lost forever).
       await env.DB
-        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = 0, updated_at = ? WHERE id = ?")
-        .bind(iso, iso, m.id)
+        .prepare(`UPDATE monitors SET last_check_at = ?, fail_streak = 0${successCols}, updated_at = ? WHERE id = ?`)
+        .bind(iso, successVal, iso, m.id)
         .run();
     }
   } else {
+    // Failure: streak + incident transition (Stage 8, D7).
     const streak = m.fail_streak + 1;
+    const nextState = failureStateAfter(incidentState, outcome.detail);
     if (outcome.announce) {
+      // The ONE incident alert — recovery_notified resets for this new
+      // incident; every later failure of the incident is log-only.
       await env.DB
-        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = ?, last_alert_at = ?, updated_at = ? WHERE id = ?")
-        .bind(iso, streak, iso, iso, m.id)
+        .prepare(
+          "UPDATE monitors SET last_check_at = ?, fail_streak = ?, last_alert_at = ?, incident_state = ?, incident_alerted_at = ?, last_error_detail = ?, recovery_notified = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(iso, streak, iso, nextState, iso, outcome.detail, iso, m.id)
         .run();
       announced = true;
-      await sendText(env, m.chat_id, formatWatchAlert(m, "error", outcome.detail, streak));
+      const text = formatWatchAlert(m, "error", outcome.detail, streak);
+      alerts.push({ id: m.id, type: m.type, target: m.target, kind: "error", text });
+      if (send) await sendText(env, m.chat_id, text);
     } else {
+      // Log-only recurrence (or first blip / rate limit): state + detail
+      // update, NO alert — this is what stops the 403 repeat loop.
       await env.DB
-        .prepare("UPDATE monitors SET last_check_at = ?, fail_streak = ?, updated_at = ? WHERE id = ?")
-        .bind(iso, streak, iso, m.id)
+        .prepare(
+          "UPDATE monitors SET last_check_at = ?, fail_streak = ?, incident_state = ?, last_error_detail = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(iso, streak, nextState, outcome.detail, iso, m.id)
         .run();
     }
+  }
+
+  if (recovery.notify) {
+    const text = formatRecoveryNotice(m, m.last_error_detail);
+    alerts.push({ id: m.id, type: m.type, target: m.target, kind: "recovery", text });
+    if (send) await sendText(env, m.chat_id, text);
   }
 
   await env.DB
@@ -4560,7 +4641,9 @@ async function runOneMonitorCheck(
     .bind(m.id, iso, outcome.kind, announced ? 1 : 0, outcome.detail)
     .run();
 
-  return { outcome, announced, report: buildWatchReport(outcome, announced, config) };
+  const report =
+    buildWatchReport(outcome, announced, config) + (recovery.notify ? " Recovery notice sent." : "");
+  return { outcome, announced, report, alerts };
 }
 
 /** Cron sweep: check every due active monitor (interval-aware, bounded). */
@@ -4573,7 +4656,7 @@ async function handleWatchSweep(env: Env): Promise<string> {
     .run();
   const rows = await env.DB
     .prepare(
-      "SELECT id, chat_id, type, target, config_json, status, interval_m, last_hash, last_state_json, last_alert_at, last_check_at, fail_streak FROM monitors WHERE status = 'active' ORDER BY COALESCE(last_check_at, '') ASC LIMIT 50",
+      "SELECT id, chat_id, type, target, config_json, status, interval_m, last_hash, last_state_json, last_alert_at, last_check_at, fail_streak, incident_state, incident_alerted_at, last_error_detail, recovery_notified FROM monitors WHERE status = 'active' ORDER BY COALESCE(last_check_at, '') ASC LIMIT 50",
     )
     .all<MonitorRow>();
   const due = (rows.results ?? [])
@@ -4582,16 +4665,28 @@ async function handleWatchSweep(env: Env): Promise<string> {
   let checked = 0;
   let alerted = 0;
   let errors = 0;
+  // Stage 8 (D7): checks persist + decide, but delivery is deferred so
+  // same-sweep failures/recoveries collapse into one grouped message.
+  const pending: PendingWatchAlert[] = [];
   for (const m of due) {
     try {
-      const res = await runOneMonitorCheck(env, m, now, WATCH_DEPS);
+      const res = await runOneMonitorCheck(env, m, now, watchDeps(env), { send: false });
       checked++;
       if (res.announced) alerted++;
       if (res.outcome.kind === "error") errors++;
+      pending.push(...res.alerts);
     } catch (e) {
       errors++;
       console.log(`watch ${m.id} crashed: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+  // Single-user bot: every monitor belongs to the same owner chat, but
+  // route by the originating monitor's chat_id anyway (never "").
+  const chatById = new Map((rows.results ?? []).map((r) => [r.id, r.chat_id]));
+  for (const text of composeSweepAlerts(pending)) {
+    const first = pending.find((p) => text.includes(p.id)) ?? pending[0];
+    const chatId = first ? chatById.get(first.id) : undefined;
+    if (chatId) await sendText(env, chatId, text);
   }
   return `sweep: ${checked} checked, ${alerted} alerted, ${errors} error(s) of ${rows.results?.length ?? 0} active`;
 }
