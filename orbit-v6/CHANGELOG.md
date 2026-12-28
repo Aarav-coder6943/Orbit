@@ -339,8 +339,22 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   with an explicit log line, so the daily backup keeps working while
   those tables exist only on local D1 (remote apply pending approval).
 - Release gate: full matrix green (925 bot + 116 desktop), `tsc` clean,
-  `gitleaks` clean. **No deploy, no remote migration applied — approval
-  requested from the user first (P11).**
+  `gitleaks` clean.
+
+### Deployment (2026-12-28, approved by user)
+
+- Migrations 0017–0019 applied to **remote D1** (19 total; D1 took an
+  automatic pre-apply backup). Schema verified: 7 seeded `interest_profile`
+  rows, monitors initialized with `incident_state='ok'`.
+- `wrangler deploy` — Worker version `48f842bb-7b16-4da0-8a69-2c8bde77b671`,
+  all 5 existing cron schedules intact (no new jobs, P8).
+- Live probes: briefing dry-run (natural text, no header/IDs), discovery
+  run, conversational E2E via webhook (grounded reply, tools logged,
+  0 exceptions), `/watch diag`, `/interests` (profile rendered) — all
+  HTTP 200, 0 exceptions in `wrangler tail`.
+- Note: the discovery probe endpoint has no `dry` mode — it sent one
+  early discovery message and claimed today's slot; the claim row was
+  removed so tonight's 20:00 IST cron runs normally.
 
 ## [5.1.1] - 2026-12-15
 

@@ -9,12 +9,12 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 6.0 complete (built, tested, **not yet deployed** — production deploy
-and remote migrations 0017–0019 await explicit approval): personal
-intelligence & natural interaction — weighted interest profile, web research
-engine, open-source radar, relevance engine, discovery memory, natural
-briefings, Watchtower incident handling, shared SSRF guard. Plan:
-`docs/v6-plan.md`, report: `docs/v6-report.md`.
+ORBIT 6.0 deployed 2026-12-28 (Worker version `48f842bb`, migrations
+0017–0019 applied to remote D1 — 19 total): personal intelligence & natural
+interaction — weighted interest profile, web research engine, open-source
+radar, relevance engine, discovery memory, natural briefings, Watchtower
+incident handling, shared SSRF guard. Plan: `docs/v6-plan.md`, report:
+`docs/v6-report.md`.
 
 ORBIT 5.1 released — human interaction engine: dialogue state, natural
 responses, calibrated personality, proactive check-ins. See

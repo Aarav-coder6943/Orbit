@@ -5,10 +5,11 @@ Same Worker (`orbit-bot`), same D1 (`orbit`), same credentials — v6 changes
 code, schema (additive only) and prompt surface; nothing about the hosting
 model changed.
 
-**Status: built and fully tested, NOT yet deployed.** Production `wrangler
-deploy` and remote migration application (0017–0019) await explicit user
-approval (spec P11 / workspace policy). Remote D1 is still at migration
-0016; migrations 0017–0019 are applied to local D1 only.
+**Status: deployed to production 2026-12-28 with explicit user approval**
+(spec P11 / workspace policy): migrations 0017–0019 applied to remote D1
+(19 total) and Worker version `48f842bb` is live. Live probes passed —
+briefing dry-run, conversational E2E (0 exceptions), `/watch diag`,
+`/interests`; see the Deployment entry in `CHANGELOG.md`.
 
 ## Release artifacts
 
@@ -28,9 +29,11 @@ approval (spec P11 / workspace policy). Remote D1 is still at migration
 | 10 — docs, changelog, release gate | (this release) | 2026-12-28 |
 
 Schema: migrations `0017_interest_profile.sql`, `0018_discovery_memory.sql`,
-`0019_watchtower_incidents.sql` — all additive, applied to **local D1 only**.
-Deploy (after approval): `cd orbit-v6/bot && npx wrangler deploy` then
-`npx wrangler d1 migrations apply orbit --remote`.
+`0019_watchtower_incidents.sql` — all additive, applied to local D1 during
+development and to **remote D1 on deployment** (2026-12-28, 19 total).
+Deploy: `cd orbit-v6/bot && npx wrangler deploy` (done — Worker version
+`48f842bb`); remote migrations: `npx wrangler d1 migrations apply orbit -y`
+(done).
 
 ## Stage 0 — Reliability
 
@@ -198,22 +201,23 @@ commands), `CHANGELOG.md` (`[6.0.0]` with per-stage entries),
 `docs/v6-plan.md` (plan, D1–D10 decisions, test plan), this report.
 `scripts/backup.ps1` export list +3 tables (`interest_profile`,
 `interest_events`, `discoveries`) with per-table best-effort logging so the
-daily backup keeps working until the remote migrations land.
+daily backup keeps working even if a table is ever missing.
 
 ## Rollback
 
 `orbit-v5/` is frozen and untouched; the Worker and D1 are shared, so a
 code rollback is `git checkout <stage-commit> -- orbit-v6 && cd
 orbit-v6/bot && npx wrangler deploy`. Migrations are additive (new tables,
-new columns) — rolling back code never breaks the schema. Until the
-deploy, the live Worker is untouched v5.1.1 and rollback is a no-op.
+new columns) — rolling back code never breaks the schema (v5.1.1 code runs
+fine against the 0017–0019 schema).
 
 ## Verification honesty
 
-Unit claims map to the 941-test suite run in this environment
-(`vitest` bot + desktop, `tsc`, `gitleaks`). No live E2E is claimed for
-v6: the deployed Worker still runs 5.1.1, remote D1 is at migration 0016,
-and every production step (`wrangler deploy`, remote migrations, live
-briefing probes) is listed above as pending explicit approval. Items that
-could not be executed here are under "Externally blocked" and are not
-marked as passing anywhere.
+Unit claims map to the 941-test suite run in this environment (`vitest`
+bot + desktop, `tsc`, `gitleaks`). Live probes after the approved 2026-12-28
+deploy: briefing dry-run text, discovery run, conversational E2E through
+the webhook (grounded reply with tool calls, 0 exceptions in `wrangler
+tail`), `/watch diag`, `/interests` — all HTTP 200. NOT live-verified here:
+sustained Watchtower incident behaviour over days, the Sunday weekly cron,
+and the externally-blocked items below — none are marked as passing
+anywhere.
