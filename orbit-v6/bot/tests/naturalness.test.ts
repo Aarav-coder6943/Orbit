@@ -242,6 +242,29 @@ describe("turn-budget wiring (source contract)", () => {
     expect(src).toContain("composeDeadlineReply(toolOps)");
   });
 
+  it("translates a deadline-window abort (TimeoutError/AbortError) too", () => {
+    // res.json()/res.text() body reads sit outside the fetch try/catch, so
+    // the abort can surface as a plain TimeoutError — must still be honest.
+    expect(src).toMatch(/e\.name === "TimeoutError"[\s\S]{0,80}Date\.now\(\) >= deadlineAt/);
+  });
+
+  it("the reply is sent BEFORE persistence (send-first, cancellation-safe)", () => {
+    const send = src.indexOf("await sendText(env, chatId, safeReply)");
+    const save = src.indexOf("await saveDialogue(env.DB, chatId, nextDlg)");
+    const push = src.indexOf('await pushMessage(env.DB, chatId, "assistant", safeReply)');
+    expect(send).toBeGreaterThan(-1);
+    expect(save).toBeGreaterThan(-1);
+    expect(push).toBeGreaterThan(-1);
+    // Command paths (3635-3637) also persist — assert on the LAST
+    // occurrences, which are the conversational tail's three statements.
+    expect(src.lastIndexOf("await sendText(env, chatId, safeReply)")).toBeLessThan(
+      src.lastIndexOf("await saveDialogue(env.DB, chatId, nextDlg)"),
+    );
+    expect(src.lastIndexOf("await saveDialogue(env.DB, chatId, nextDlg)")).toBeLessThan(
+      src.lastIndexOf('await pushMessage(env.DB, chatId, "assistant", safeReply)'),
+    );
+  });
+
   it("cron callers are unaffected (no deadline argument)", () => {
     // Only the chat loop may pass deadlineAt; cron paths keep the old shape.
     expect(src.match(/callLLM\(env,/g)!.length).toBeGreaterThanOrEqual(2);

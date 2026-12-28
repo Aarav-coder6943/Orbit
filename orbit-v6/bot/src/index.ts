@@ -3920,6 +3920,21 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
         }`,
       );
       finalText = composeDeadlineReply(toolOps);
+    } else if (
+      e instanceof Error &&
+      (e.name === "TimeoutError" || e.name === "AbortError") &&
+      Date.now() >= deadlineAt - 1_000
+    ) {
+      // The deadline abort can surface from ANY await inside callLLM —
+      // res.json()/res.text() body reads sit outside the fetch try/catch —
+      // so translate it here too (2026-12-28: surfaced as a generic
+      // "llm error TimeoutError" instead of the honest deadline reply).
+      console.log(
+        `chat turn deadline via abort — ops: ${
+          toolOps.map((o) => `${o.name}=${o.ok ? "ok" : "fail"}`).join(", ") || "none"
+        }`,
+      );
+      finalText = composeDeadlineReply(toolOps);
     } else {
       console.error("llm error", e);
       finalText = "Hit an error processing that — try again in a moment.";
@@ -3957,9 +3972,19 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
     const captured = captureFollowUp(safeReply, now.toISOString());
     if (captured) nextDlg = setPending(nextDlg, captured, "conversation", now.toISOString());
   }
-  // ORBIT 5.1 health fix: persistence is best-effort — a D1 hiccup must
-  // never swallow the reply itself (2026-12-15 incident). Log and keep
-  // going: the user still gets the answer, dialogue state rebuilds next turn.
+  // ORBIT 6.0 hotfix (2026-12-28): SEND FIRST, persist after. The old
+  // order (saveDialogue → pushMessage → sendText) stacked up to three
+  // 5s-bounded D1 waits BEFORE the send — 15s worst case, which could
+  // push sendText past the ~30s waitUntil cancellation and swallow a
+  // reply that was already composed (one leg of the 12:35 silence).
+  // The user gets the answer first; if cancellation lands mid-persist,
+  // dialogue/history rebuild next turn (both best-effort by design).
+  try {
+    await sendText(env, chatId, safeReply);
+  } catch (e) {
+    console.error("sendText", e);
+  }
+
   try {
     await saveDialogue(env.DB, chatId, nextDlg);
   } catch (e) {
@@ -3971,7 +3996,6 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   } catch (e) {
     console.error("pushMessage", e);
   }
-  await sendText(env, chatId, safeReply);
 }
 
 // ---------- Voice notes (ORBIT 4.0 Phase 1) ----------
