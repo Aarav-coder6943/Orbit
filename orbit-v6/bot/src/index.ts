@@ -10,6 +10,7 @@ import {
   applyDiscoveryFeedback,
   applyFeedback,
   categorizeTopic,
+  effectiveWeight,
   formatInterestProfile,
   loadProfile,
   loadRecentEvents,
@@ -17,7 +18,18 @@ import {
   parseWeight,
   resetLearnedDeltas,
   setBaseWeight,
+  type InterestCategory,
 } from "./interests";
+import {
+  composeEvening,
+  eveningWhy,
+  morningSchedule,
+  overdueDisplay,
+  shouldSendMorning,
+  splitForTelegram,
+  stripInternalIds,
+  type EveningItem,
+} from "./briefing";
 import {
   formatDiscoveries,
   isDiscoveryFeedback,
@@ -48,6 +60,7 @@ import {
   parseProfile,
   removeHardware,
   removeProject,
+  scoreItem,
   upsertProject,
   type Profile,
 } from "./relevance";
@@ -5917,6 +5930,58 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
     .map((r) => `- ${r.topic} (asked ${r.count}×)`)
     .join("\n");
 
+  // Stage 6 (P6): today's research/radar findings drive the evening note
+  // when they exist — deterministic, relevance-scored, original links,
+  // no model call needed. Storage/query failure falls through to HN.
+  try {
+    const fresh = (await dbTimeout(
+      "discEvening",
+      queryDiscoveries(env.DB, { period: "day", limit: 8 }),
+    )) ?? [];
+    if (fresh.length) {
+      const profile = await loadRelevanceProfile(env);
+      const profRows = (await dbTimeout("interestsRead", loadProfile(env.DB))) ?? [];
+      const weights: Record<string, number> = {};
+      for (const r of profRows) weights[r.category] = effectiveWeight(r.base_weight, r.learned_delta);
+      const scored = fresh
+        .map((r) => ({
+          row: r,
+          result: scoreItem(
+            { title: r.title, excerpt: r.extract, category: r.category },
+            profile,
+            weights,
+          ),
+        }))
+        .filter((s) => !s.result.drop)
+        .sort((a, b) => b.result.total - a.result.total)
+        .slice(0, 4);
+      const items: EveningItem[] = scored.map((s) => ({
+        title: s.row.title,
+        url: s.row.url,
+        why: eveningWhy(
+          s.result.matchedProjects,
+          s.row.category && s.row.category in INTEREST_LABELS
+            ? INTEREST_LABELS[s.row.category as InterestCategory]
+            : null,
+          s.result.hardwareNotes[0] ?? null,
+        ),
+        source: s.row.source_name,
+      }));
+      const note = `Looked at ${fresh.length} find${fresh.length === 1 ? "" : "s"} from today's research.`;
+      const message = stripInternalIds(composeEvening(items, today, note));
+      for (const chunk of splitForTelegram(message)) await sendText(env, chatId, chunk);
+      await env.DB
+        .prepare("INSERT INTO meta (key, value) VALUES ('last_discovery', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
+        .bind(message, message)
+        .run();
+      await finishRun(env.DB, "discovery", today, "sent");
+      return `sent to ${chatId}`;
+    }
+  } catch (e) {
+    console.error("discovery memory path:", e instanceof Error ? e.message : e);
+    // fall through to the HN path — never lose the evening note
+  }
+
   const idsRes = await fetch("https://hacker-news.firebaseio.com/v0/topstories.json");
   if (!idsRes.ok) {
     // Fail the claim instead of returning: an early return used to leave the
@@ -5949,8 +6014,9 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
       content:
         "You write a short daily tech/AI discovery briefing for one personal user. " +
         "Select ONLY items genuinely relevant to the stated interests (or clearly major AI/tech news if no interests). " +
-        "Plain text, no markdown. Max 6 items, one line each: what it is and why it matters. " +
-        "Do not invent stories — only use the numbered list provided. If nothing fits, say so.",
+        "Plain text, no markdown. Max 6 items, one line each: what it is, why it matters, then the original URL. " +
+        "Never include record IDs or codes (anything shaped like orbit-…). " +
+        "Do not invent stories — only use the numbered list provided. If nothing fits, say so in one short line.",
     },
     {
       role: "user",
@@ -5965,7 +6031,9 @@ async function runDiscovery(env: Env, force = false): Promise<string> {
       await failRun(env.DB, "discovery", today, "empty LLM response");
       return `failed: empty LLM response`;
     }
-    await sendText(env, chatId, `ORBIT discovery — ${today}\n\n${text}`);
+    // Stage 6 (P6): strip echoed IDs, split long reports at line boundaries.
+    const message = stripInternalIds(`ORBIT discovery — ${today}\n\n${text}`);
+    for (const chunk of splitForTelegram(message)) await sendText(env, chatId, chunk);
     // Store the last discovery so /discover can replay it without a model call.
     await env.DB
       .prepare("INSERT INTO meta (key, value) VALUES ('last_discovery', ?) ON CONFLICT(key) DO UPDATE SET value = ?")
@@ -5990,48 +6058,79 @@ async function runBriefing(env: Env, force = false, dry = false): Promise<string
     const active = await listRecords(env.DB, undefined, "active", 30);
     const due = await env.DB
       .prepare("SELECT id, body, due_date FROM records WHERE kind = 'commitment' AND due_date IS NOT NULL AND status = 'active' ORDER BY due_date ASC LIMIT 10")
-      .all();
+      .all<{ id: string; body: string; due_date: string }>();
 
-    const dueLines = (due.results ?? [])
-      .map((r) => {
-        const overdue = (r.due_date as string) < today ? "  [OVERDUE]" : "";
-        return `- ${r.due_date}: ${r.body} (${r.id})${overdue}`;
-      })
-      .join("\n");
+    // Stage 6 (P6): ageing — full detail ≤3 mornings, then a count line;
+    // no record IDs anywhere the model (or chat) can see them.
+    const dueRows = (due.results ?? []).map((r) => ({ due_date: r.due_date, body: r.body }));
+    const overdue = overdueDisplay(dueRows, today);
+    const dueLines = [
+      ...overdue.lines,
+      ...(overdue.countLine ? [`- ${overdue.countLine}`] : []),
+    ].join("\n");
+    const dueCount = dueRows.length;
 
     // Deterministic schedule block — composed in code, never by the model.
+    // Stage 6 (P6): natural prose; an empty day yields "" so no
+    // "(nothing scheduled)" status-report line ever reaches chat.
     const schedules = await loadSchedules(env.DB, "active");
     const exceptions = await loadExceptions(env.DB, today, today);
     const modes = await loadModes(env.DB);
-    const dayBlock = composeDay(schedules, exceptions, modes, today);
+    const scheduleText = morningSchedule(schedules, exceptions, modes, today);
 
     // Due-today reminders (Phase 4 integration) — deterministic, same
     // block shape as /schedule; the model is told it is already shown.
-    const remBlock = formatUpcomingReminders(await upcomingReminderRows(env.DB, chatId, today), Date.now());
+    const remRows = await upcomingReminderRows(env.DB, chatId, today);
+    const remBlock = formatUpcomingReminders(remRows, Date.now());
 
     // Priority engine + decision journal context (Phase 2 + 5).
+    // Stage 6: rendered WITHOUT record IDs — they leak into chat (P5/D9).
     const fd = await loadFocusData(env, today);
-    const focusBlock = focusLines(fd.focus, 3, 0);
+    const focusBlock = fd.focus
+      .slice(0, 3)
+      .map((it) => {
+        const dueBit = it.record.due_date ? ` · due ${it.record.due_date}` : "";
+        return `- [${it.result.score} ${it.result.band}] ${it.record.body}${dueBit}`;
+      })
+      .join("\n");
     const decisionsDue = await env.DB
       .prepare("SELECT id, decision, expected FROM decisions WHERE outcome IS NULL AND review_on <= ? ORDER BY review_on ASC LIMIT 5")
       .bind(today)
       .all<{ id: string; decision: string; expected: string | null }>();
     const decisionLines = (decisionsDue.results ?? [])
-      .map((d) => `- ${d.id}: ${d.decision}${d.expected ? ` (expected: ${d.expected})` : ""}`)
+      .map((d) => `- ${d.decision}${d.expected ? ` (expected: ${d.expected})` : ""}`)
       .join("\n");
+
+    // Stage 6 content gate (P6): nothing real to say → don't send. The
+    // run still finishes (marked skipped) so the day isn't retried.
+    if (
+      !shouldSendMorning({
+        focusCount: fd.focus.length,
+        scheduleText,
+        dueCount,
+        reminderCount: Array.isArray(remRows) ? remRows.length : 0,
+        decisionCount: decisionsDue.results?.length ?? 0,
+      })
+    ) {
+      if (!dry) await finishRun(env.DB, "briefing", today, "skipped: nothing to brief");
+      return "skipped: nothing to brief";
+    }
 
     const messages = [
       { role: "system", content: SYSTEM_PROMPT },
       {
         role: "user",
         content:
-          `Write today's operations briefing (${today}, Asia/Kolkata). Be concrete and short — max 8 lines. ` +
-          `Cover: top priorities, upcoming deadlines, anything that needs attention. Do not invent items; ` +
-          `use only what is given. The schedule and reminders blocks below are already shown to the user — do not repeat them, ` +
-          `but DO mention if a priority conflicts with either. Mention decisions due for review at the end.\n\n` +
-          `SCHEDULE (verbatim):\n${dayBlock}\n\n` +
-          `REMINDERS DUE TODAY (verbatim):\n${remBlock || "(none)"}\n\n` +
-          `RANKED FOCUS (scores from the priority engine, already explained — summarize, don't re-explain):\n${focusBlock || "(none)"}\n\n` +
+          `Write today's morning note (${today}, Asia/Kolkata). Plain text, no markdown, max 8 lines. ` +
+          `Do NOT start with a header, greeting, or the word "briefing" — open straight into what matters today. ` +
+          `Never include record IDs or codes (anything shaped like orbit-…). ` +
+          `Write like a sharp friend, not a status report: no "Mode:"/"Schedule:" labels, no bullet-point listing of everything. ` +
+          `Cover: top priorities, upcoming deadlines, anything that needs attention, and decisions due for review at the end. ` +
+          `Do not invent items; use only what is given. The schedule and reminders blocks below are already shown to the user — ` +
+          `do not repeat them, but DO mention if a priority conflicts with either.\n\n` +
+          `SCHEDULE:\n${scheduleText || "(nothing scheduled — leave the topic out)"}\n\n` +
+          `REMINDERS DUE TODAY (already shown):\n${remBlock || "(none)"}\n\n` +
+          `RANKED FOCUS (summarize, don't re-explain scores):\n${focusBlock || "(none)"}\n\n` +
           `Decisions due for review:\n${decisionLines || "(none)"}\n\n` +
           `Active records:\n${fmtRows(active)}\nUpcoming commitments:\n${dueLines || "(none)"}`,
       },
@@ -6043,10 +6142,12 @@ async function runBriefing(env: Env, force = false, dry = false): Promise<string
       if (!dry) await failRun(env.DB, "briefing", today, "empty LLM response");
       return `failed: empty LLM response (${JSON.stringify(resp).slice(0, 200)})`;
     }
-    const remShown = remBlock ? `\n\n${remBlock}` : "";
-    const message = `ORBIT briefing — ${today}\n\n${dayBlock}${remShown}\n\n${text}`;
+    // Stage 6: strip echoed IDs, drop the robotic header, split long
+    // reports at line boundaries (P6).
+    const parts = [scheduleText, remBlock, text].filter(Boolean);
+    const message = stripInternalIds(parts.join("\n\n"));
     if (dry) return message;
-    await sendText(env, chatId, message);
+    for (const chunk of splitForTelegram(message)) await sendText(env, chatId, chunk);
     await finishRun(env.DB, "briefing", today, "sent");
     return `sent to ${chatId}`;
   } catch (e) {
