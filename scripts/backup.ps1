@@ -51,13 +51,19 @@ try {
 
     # 3. Dump the live D1 store (the serverless bot's database) to JSON.
     #    wrangler must be reachable; it lives in bot/node_modules.
+    #    ORBIT 6.0 (Stage 10): +3 tables (interest_profile, interest_events,
+    #    discoveries — migrations 0017/0018). Those three do not exist on
+    #    REMOTE D1 until the v6 migrations are applied (deployment approval
+    #    pending), so each export is now best-effort: a missing table is
+    #    logged and the remaining tables still export.
     $botDir = Join-Path $orbitRoot "bot"
     $tables = @("records", "messages", "interests", "meta", "counters",
                 "schedules", "schedule_exceptions", "operating_modes", "cron_runs",
                 "memory", "decisions", "plans", "plan_items",
                 "milestones", "followups", "voice_notes",
                 "devices", "tasks", "approvals", "audit_log",
-                "monitors", "watch_runs", "automation_runs", "device_voice")
+                "monitors", "watch_runs", "automation_runs", "device_voice",
+                "interest_profile", "interest_events", "discoveries")
     $d1Dir = Join-Path $oneDriveBackup "d1"
     New-Item -ItemType Directory -Force -Path $d1Dir | Out-Null
     foreach ($t in $tables) {
@@ -68,6 +74,10 @@ try {
                 Out-File -FilePath $out -Encoding utf8
             if ($LASTEXITCODE -ne 0) { throw "wrangler exit $LASTEXITCODE" }
             Log "d1: exported $t"
+        } catch {
+            # Best-effort per table: one missing/unreachable table must not
+            # abort the remaining exports (failure stays visible in the log).
+            Log "d1: export $t FAILED: $_"
         } finally {
             Pop-Location
         }

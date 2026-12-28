@@ -323,6 +323,25 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   approval binding, exact-param prompt, e-stop dispatch block).
 - **925 bot + 116 desktop green**, tsc clean.
 
+### Stage 10 — Docs, backup, release gate (P11)
+
+- `README.md`: status updated to "6.0 complete, not yet deployed —
+  production deploy and remote migrations 0017–0019 await explicit
+  approval"; phase row 6.0-10 ✅; test counts corrected (925 bot + 116
+  desktop); `docs/v6-report.md` linked.
+- `docs/v6-report.md`: full implementation report — release-artifact
+  commit table, per-stage summaries, test matrix mapped to actual test
+  homes (the plan's `scheduling.test.ts` coverage lives in
+  `stage0.test.ts` + `research.test.ts`), externally-blocked list,
+  security re-check, rollback, verification honesty.
+- `scripts/backup.ps1`: D1 export list +3 tables (`interest_profile`,
+  `interest_events`, `discoveries`); per-table export is now best-effort
+  with an explicit log line, so the daily backup keeps working while
+  those tables exist only on local D1 (remote apply pending approval).
+- Release gate: full matrix green (925 bot + 116 desktop), `tsc` clean,
+  `gitleaks` clean. **No deploy, no remote migration applied — approval
+  requested from the user first (P11).**
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

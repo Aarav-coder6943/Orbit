@@ -9,9 +9,12 @@ manually maintain a second brain.
 
 ## Status
 
-ORBIT 6.0 in progress — personal intelligence & natural interaction: weighted
-interest profile, web research engine, open-source radar, relevance engine,
-natural briefings, Watchtower incident handling. Plan: `docs/v6-plan.md`.
+ORBIT 6.0 complete (built, tested, **not yet deployed** — production deploy
+and remote migrations 0017–0019 await explicit approval): personal
+intelligence & natural interaction — weighted interest profile, web research
+engine, open-source radar, relevance engine, discovery memory, natural
+briefings, Watchtower incident handling, shared SSRF guard. Plan:
+`docs/v6-plan.md`, report: `docs/v6-report.md`.
 
 ORBIT 5.1 released — human interaction engine: dialogue state, natural
 responses, calibrated personality, proactive check-ins. See
@@ -65,9 +68,9 @@ responses, calibrated personality, proactive check-ins. See
 | 6.0-7 | Natural interaction: conversational replies, no robotic reports, ID stripping | ✅ 2026-12-28 |
 | 6.0-8 | Watchtower incidents: one alert per incident, grouping, recovery notice (migration `0019`) | ✅ 2026-12-28 |
 | 6.0-9 | Security: shared SSRF guard, prompt-injection resistance suite | ✅ 2026-12-28 |
-| 6.0-10 | Docs, changelog, backup export list, release gate (deploy needs approval) | ⬜ planned |
+| 6.0-10 | Docs, changelog, backup export list, release gate (deploy needs approval) | ✅ 2026-12-28 |
 
-Run tests: `cd bot && npm test` (660 unit tests) and `cd desktop && npm test` (116 agent tests).
+Run tests: `cd bot && npm test` (925 unit tests) and `cd desktop && npm test` (116 agent tests).
 Desktop agent: `cd desktop && npm run build`, then `.\start-agent.ps1` (see `docs/device.md`).
 Apply migrations: `cd bot && npx wrangler d1 migrations apply orbit --remote`.
 Deploy: `cd bot && npx wrangler deploy` (from `orbit-v6/bot` — same Worker, same D1).
