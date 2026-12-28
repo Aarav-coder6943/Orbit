@@ -210,6 +210,41 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   content gate, lossless line-boundary splitting, evening format +
   honesty + ID survival — **849 bot + 116 desktop green**, tsc clean.
 
+### Stage 7 — Natural interaction (P5/§7)
+
+- New `src/naturalness.ts` — three deterministic pieces:
+  - **Prompt contract**: `CONVERSATION_RULES` / `CONVERSATION_RULES_TEXT`
+    are the V6 §Conversation additions, embedded into `SYSTEM_PROMPT` from
+    one source of truth — context-awareness (never re-announce known
+    info), restrained headings (no section titles/ALL-CAPS labels in
+    ordinary replies), no status-report/console phrasing, no invented
+    activities/feelings, no unnecessary follow-ups, internal-ID ban (D9),
+    humour per personality config.
+  - **`naturalizeReply` post-processor** (conversational replies only —
+    management commands return earlier and keep their IDs): wraps
+    `polishReply`, then strips echoed `orbit-*` IDs, removes banned
+    leading openers ("Certainly!", "Sure thing, …" — re-capitalizing),
+    removes trailing formulaic offers (question form must end `?`,
+    statement form must BE the trailing sentence; sentence-boundary
+    lookbehind so mid-paragraph mentions are never cut), flattens markdown
+    headings Telegram renders literally, and drops known robotic context
+    lines (`Mode: normal`, `Schedule: (nothing scheduled)`, cron headers)
+    while leaving legitimate lists the user asked for untouched.
+  - **`captureFollowUp` follow-up suppression**: a formulaic closing
+    offer ("Anything else you need?", "How may I assist you further?")
+    never becomes the pending open question — so the user's next
+    unrelated message can't be mis-grounded as an answer to it. Genuine
+    questions and decision-needed offers still capture.
+- `index.ts` wiring: `SYSTEM_PROMPT` embeds `CONVERSATION_RULES_TEXT`;
+  the reply path uses `naturalizeReply`; the dialogue capture site uses
+  `captureFollowUp`.
+- 18 new tests (`tests/naturalness.test.ts`): prompt-contract assertions
+  (every P5 clause present, bullets well-formed, source-level check that
+  `index.ts` embeds the block), post-processor fixtures (ID strip,
+  openers, trailing-vs-mid offers, headings, robotic lines vs legit
+  lists, polish passthrough, byte-identical ordinary replies),
+  suppression cases — **867 bot + 116 desktop green**, tsc clean.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.

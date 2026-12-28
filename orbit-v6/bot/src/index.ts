@@ -183,7 +183,6 @@ import {
 } from "./voice";
 // ORBIT 5.1 — dialogue state, response composition, proactive intelligence.
 import {
-  captureOpenQuestion,
   clearPending,
   consumeProactiveRef,
   emptyDialogue,
@@ -198,7 +197,8 @@ import {
   type Pending,
   type PendingReminder,
 } from "./conversation";
-import { classifySocial, polishReply, socialReply } from "./compose";
+import { classifySocial, socialReply } from "./compose";
+import { CONVERSATION_RULES_TEXT, captureFollowUp, naturalizeReply } from "./naturalness";
 import {
   buildCasualCandidates,
   buildCheckinMessage,
@@ -518,7 +518,9 @@ Conversation (how every reply reads):
 - You may react without acting: not every message needs a tool call, a
   reminder, a memory, or a suggestion.
 - Only tool results prove something happened. Never claim success, a save,
-  or a change the tools did not return.`;
+  or a change the tools did not return.
+
+${CONVERSATION_RULES_TEXT}`;
 
 const TOOLS = [
   {
@@ -3870,7 +3872,9 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
 
   // ORBIT 5.1 Phase 2: the single post-processing layer between model and
   // Telegram. v5.0 sent finalText raw, so markdown leaked (diagnosis §4).
-  const polished = polishReply(finalText);
+  // ORBIT 6.0 Stage 7: naturalizeReply wraps polish — ID strip (D9),
+  // banned opener/offer removal, heading flatten, robotic-line drop.
+  const polished = naturalizeReply(finalText);
   const safeReply = polished || "(no response — try rephrasing)";
 
   // Persist what this turn established: tool ops, the pending question the
@@ -3890,7 +3894,9 @@ async function handleMessage(env: Env, chatId: number, userId: number, text: str
   } else if (reminderCreated) {
     nextDlg = clearPending(nextDlg, now.toISOString());
   } else {
-    const captured = captureOpenQuestion(safeReply, now.toISOString());
+    // Stage 7 follow-up suppression: formulaic closing offers never pin
+    // the next pending question (P5 "no unnecessary follow-ups").
+    const captured = captureFollowUp(safeReply, now.toISOString());
     if (captured) nextDlg = setPending(nextDlg, captured, "conversation", now.toISOString());
   }
   // ORBIT 5.1 health fix: persistence is best-effort — a D1 hiccup must

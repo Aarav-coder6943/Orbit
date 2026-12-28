@@ -1,0 +1,156 @@
+// ORBIT 6.0 Stage 7 — natural interaction (P5, plan §7).
+//
+// Pins: the prompt contract (§Conversation V6 rules exist and are actually
+// embedded in SYSTEM_PROMPT), the conversational post-processor (ID strip
+// D9, banned opener/trailing-offer removal, heading flatten, robotic-line
+// drop, untouched ordinary replies), and follow-up suppression (formulaic
+// closing offers never pin the next pending question).
+
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import {
+  CONVERSATION_RULES,
+  CONVERSATION_RULES_TEXT,
+  captureFollowUp,
+  naturalizeReply,
+} from "../src/naturalness";
+
+const NOW = "2026-12-28T09:00:00.000Z";
+
+// ---------------------------------------------------------------------------
+// Prompt contract
+// ---------------------------------------------------------------------------
+
+describe("prompt contract (§Conversation V6 rules)", () => {
+  const rules = CONVERSATION_RULES.join("\n");
+
+  it("covers every P5 clause the plan requires", () => {
+    expect(rules).toMatch(/already established/); // context-aware, no repeating known info
+    expect(rules).toMatch(/No headings/); // restrained headings
+    expect(rules).toMatch(/status-report/); // no robotic/status-report phrasing
+    expect(rules).toMatch(/never invent\s+activities/); // no fabricated activities/feelings
+    expect(rules).toMatch(/unnecessary follow-ups/); // no unnecessary follow-ups
+    expect(rules).toMatch(/internal record IDs/); // D9 — never expose internal IDs
+    expect(rules).toMatch(/humour/); // occasional humour per config
+    expect(rules).toMatch(/list only when the content is genuinely list-shaped|short lists/);
+  });
+
+  it("every rule is a bullet and non-empty", () => {
+    expect(CONVERSATION_RULES.length).toBeGreaterThanOrEqual(6);
+    for (const r of CONVERSATION_RULES) {
+      expect(r.startsWith("- ")).toBe(true);
+      expect(r.length).toBeGreaterThan(20);
+    }
+    expect(CONVERSATION_RULES_TEXT).toBe(CONVERSATION_RULES.join("\n"));
+  });
+
+  it("SYSTEM_PROMPT actually embeds the rules block", () => {
+    const src = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+    expect(src).toContain("${CONVERSATION_RULES_TEXT}");
+    expect(src).toContain("Conversation (how every reply reads)");
+  });
+
+  it("rules do not contradict the hard store rules (no 'invent due dates' drift)", () => {
+    expect(rules).not.toMatch(/invent a due_date|NEVER invent a due_date/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Post-processor
+// ---------------------------------------------------------------------------
+
+describe("naturalizeReply (conversational post-process, D9)", () => {
+  it("strips internal IDs — bare and wrapped", () => {
+    expect(naturalizeReply("Top priority is submit form (orbit-commitment-0001)")).toBe(
+      "Top priority is submit form",
+    );
+    expect(naturalizeReply("I updated orbit-schedule-0007 for you")).toBe(
+      "I updated for you",
+    );
+  });
+
+  it("removes a banned leading opener and re-capitalizes", () => {
+    expect(naturalizeReply("Certainly! I've saved it.")).toBe("I've saved it.");
+    expect(naturalizeReply("Sure thing, saved it.")).toBe("Saved it.");
+    expect(naturalizeReply("Happy to help — done.")).toBe("Done.");
+  });
+
+  it("removes only a TRAILING formulaic offer, not a mid-reply one", () => {
+    expect(naturalizeReply("Saved it. Anything else you need?")).toBe("Saved it.");
+    expect(naturalizeReply("Done. How may I assist you further?")).toBe("Done.");
+    // mid-reply mention stays (cutting mid-paragraph is worse)
+    const mid = "Two things. First, done. Then: let me know if you need anything else later.";
+    expect(naturalizeReply(mid)).toContain("let me know if you need anything else later");
+  });
+
+  it("flattens markdown headings Telegram would render literally", () => {
+    expect(naturalizeReply("## Priority\nDo the thing")).toBe("Priority\nDo the thing");
+    expect(naturalizeReply("# Status\nAll good")).toBe("Status\nAll good");
+  });
+
+  it("drops known robotic context lines, keeps legitimate schedule lists", () => {
+    const echo = ["Mode: normal", "Schedule: (nothing scheduled)", "Your class is at 9."].join("\n");
+    expect(naturalizeReply(echo)).toBe("Your class is at 9.");
+    const cronHeader = "ORBIT briefing — 2026-12-28\n\nShip the thing.";
+    expect(naturalizeReply(cronHeader)).toBe("Ship the thing.");
+    // a schedule list the user asked for is NOT a robotic echo
+    const legit = "Schedule:\n- 09:00 Class";
+    expect(naturalizeReply(legit)).toBe(legit);
+  });
+
+  it("still applies markdown polish (**bold**, `code`)", () => {
+    expect(naturalizeReply("**done** and `ok`")).toBe("done and ok");
+  });
+
+  it("leaves an ordinary reply byte-identical", () => {
+    const plain = "Your exam is on the 20th — I've noted it.";
+    expect(naturalizeReply(plain)).toBe(plain);
+    expect(naturalizeReply("Why?")).toBe("Why?");
+  });
+
+  it("never throws on empty/garbage input", () => {
+    expect(naturalizeReply("")).toBe("");
+    expect(naturalizeReply("   ")).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Follow-up suppression
+// ---------------------------------------------------------------------------
+
+describe("captureFollowUp (follow-up suppression)", () => {
+  it("a formulaic closing offer never becomes the pending question", () => {
+    expect(captureFollowUp("Saved it. Anything else you need?", NOW)).toBeNull();
+    expect(captureFollowUp("Done — is there anything else?", NOW)).toBeNull();
+    expect(captureFollowUp("Set. How may I assist you further?", NOW)).toBeNull();
+    expect(captureFollowUp("Done. Anything else?", NOW)).toBeNull();
+  });
+
+  it("a genuine question still captures", () => {
+    const p = captureFollowUp("What time works for you — 3pm or 5pm?", NOW);
+    expect(p).not.toBeNull();
+    expect(p!.kind).toBe("open");
+    expect(p!.question).toContain("3pm or 5pm");
+  });
+
+  it("an offer that needs a decision still captures", () => {
+    expect(captureFollowUp("Done. Want me to set a reminder for it?", NOW)).not.toBeNull();
+  });
+
+  it("non-question replies never capture", () => {
+    expect(captureFollowUp("Saved it.", NOW)).toBeNull();
+    expect(captureFollowUp("", NOW)).toBeNull();
+  });
+
+  it("respects the original capture rules (over-long replies)", () => {
+    const long = `${"Filler sentence. ".repeat(40)}And now a question?`;
+    expect(captureFollowUp(long, NOW)).toBeNull();
+  });
+
+  it("suppresses AFTER naturalize strips the offer (belt and braces)", () => {
+    const raw = "Locked in. Anything else you want me to do?";
+    const natural = naturalizeReply(raw);
+    expect(natural).toBe("Locked in.");
+    expect(captureFollowUp(natural, NOW)).toBeNull();
+  });
+});
