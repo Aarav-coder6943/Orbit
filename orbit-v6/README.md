@@ -56,12 +56,12 @@ responses, calibrated personality, proactive check-ins. See
 | 5.1-4 | Proactive check-ins: grounded candidates, frequency caps, quiet hours, `/proactive` + `/quiet` | ✅ 2026-12-15 |
 | 5.1-5 | Efficiency metrics + conversational evaluation suite + ORBIT 5.1 report | ✅ 2026-12-15 |
 | 6.0-0 | Reliability: cron failures recorded (not deleted), checkin runs finish, cron LLM token budget | ✅ 2026-12-27 |
-| 6.0-1 | Interest intelligence: weighted 7-category profile, feedback learning (migration `0017`) | ⬜ planned |
-| 6.0-2 | Web research engine (`personal-intelligence`): multi-source search, dedupe, verification (migration `0018`) | ⬜ planned |
-| 6.0-3 | Open-source radar (`opensource-radar`): GitHub/HN/HF/PyPI/npm with evidence, not star-ranked | ⬜ planned |
-| 6.0-4 | Personal relevance engine: project + hardware fit scoring, no generic recs | ⬜ planned |
-| 6.0-5 | Discovery memory: provenance split, feedback→interest loop, `/discoveries` | ⬜ planned |
-| 6.0-6 | Telegram quality: natural morning/evening briefings, overdue ageing, chunking | ⬜ planned |
+| 6.0-1 | Interest intelligence: weighted 7-category profile, feedback learning (migration `0017`) | ✅ 2026-12-27 |
+| 6.0-2 | Web research engine (`personal-intelligence`): multi-source search, dedupe, verification (migration `0018`) | ✅ 2026-12-27 |
+| 6.0-3 | Open-source radar (`opensource-radar`): GitHub/HN/HF/PyPI/npm with evidence, not star-ranked | ✅ 2026-12-27 |
+| 6.0-4 | Personal relevance engine: project + hardware fit scoring, no generic recs | ✅ 2026-12-27 |
+| 6.0-5 | Discovery memory: provenance split, feedback→interest loop, `/discoveries` | ✅ 2026-12-27 |
+| 6.0-6 | Telegram quality: natural morning/evening briefings, overdue ageing, chunking | ✅ 2026-12-28 |
 | 6.0-7 | Natural interaction: conversational replies, no robotic reports, ID stripping | ⬜ planned |
 | 6.0-8 | Watchtower incidents: one alert per incident, grouping, recovery notice (migration `0019`) | ⬜ planned |
 | 6.0-9 | Security: shared SSRF guard, prompt-injection resistance suite | ⬜ planned |

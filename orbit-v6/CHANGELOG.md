@@ -171,6 +171,45 @@ same Worker `orbit-bot`, same D1 `orbit`). Plan: `docs/v6-plan.md`.
   idempotency, feedback→delta loop incl. fallback categorization and
   missing-profile safety — **826 bot + 116 desktop green**, tsc clean.
 
+### Stage 6 — Telegram quality (P6 + briefing parts of P5)
+
+- New `src/briefing.ts` — pure helpers for both cron briefings:
+  - **`stripInternalIds` (D9/P5)**: record codes (`orbit-commitment-0001`
+    …) are removed from all outbound briefing text — wrappers
+    `(orbit-…)`/`[orbit-…]` dropped whole, bare tokens stripped, leftover
+    punctuation tidied — even when the model echoes them from context.
+  - **Overdue ageing (plan decision)**: due/overdue lines carry no IDs;
+    full detail for at most 3 mornings (`overdue since … (Nd)`), older
+    rows collapse into one `N older commitment(s) still overdue` count
+    line; due-today/upcoming items stay as plain `due …` lines.
+  - **`morningSchedule`**: natural prose for the day — `Today: 09:00-10:00
+    Class.` / `Heads up: … mode until …` / `Cancelled: …`; an empty day
+    yields `""` so `Schedule: (nothing scheduled)` can never reach chat.
+  - **`shouldSendMorning` content gate (P6)**: the briefing sends only
+    when focus, schedule, due, reminders or decisions have real content —
+    never just because the cron ran; the run finishes as
+    `skipped: nothing to brief` (no same-day retry loop).
+  - **`splitForTelegram` (P6)**: long reports split at line boundaries,
+    no line cut mid-way, content lossless.
+  - **`composeEvening`/`eveningWhy` (P6)**: evening note = best items +
+    why (only claims the relevance scorer computed) + original URL +
+    feedback next step (`save`/`reject <title>`), or an honest
+    "nothing cleared the relevance bar" state with the research note.
+- `runBriefing` rewrite: ID-free focus/decision/due context, natural
+  schedule prose, prompt now bans headers/greetings/ID codes/status-report
+  tone, output assembled without the robotic `ORBIT briefing — date`
+  header, IDs stripped, messages split.
+- `runDiscovery` rewrite: **today's research/radar findings drive the
+  evening note first** (relevance-scored, top 4, deterministic — no model
+  call); any storage/query failure falls through to the existing HN path
+  (unchanged behaviour as fallback), which now requires original URLs per
+  item, strips IDs and splits long output.
+- 23 new tests (`tests/briefing.test.ts`): ID stripping (bare/wrapped/
+  punctuation tidy), overdue ageing boundaries (3d full, 4d collapsed,
+  count line), natural schedule (silence when empty, mode/cancelled),
+  content gate, lossless line-boundary splitting, evening format +
+  honesty + ID survival — **849 bot + 116 desktop green**, tsc clean.
+
 ## [5.1.1] - 2026-12-15
 
 Post-release health fixes after a same-day incident.
